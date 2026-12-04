@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from .auth import normalize_team_domain
 from .util import (
     DEFAULT_EXTRA_ALLOWED_DIRS,
     DEFAULT_MAX_FILE_BYTES,
@@ -51,6 +52,8 @@ def _create_config_file(config_path: Path, cwd: str, shell: str) -> str:
         "shell": shell,
         "extra_allowed_dirs": list(DEFAULT_EXTRA_ALLOWED_DIRS),
         "access_common_name": DUMMY_ACCESS_COMMON_NAME,
+        "access_team_domain": "",
+        "access_aud": "",
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     try:
@@ -73,6 +76,8 @@ class _Args(argparse.Namespace):
     config_path: str
     extra_cwd_dirs: list[Path]
     access_common_name: str
+    access_team_domain: str
+    access_aud: str
 
 
 def parse_and_validate_args(
@@ -169,6 +174,8 @@ def parse_and_validate_args(
     args.config_path = str(config_path)
     args.extra_cwd_dirs = []
     args.access_common_name = ""
+    args.access_team_domain = ""
+    args.access_aud = ""
     config = _load_config_file(config_path)
     if config is not None:
         args.auth_token = config["auth_token"]
@@ -219,6 +226,19 @@ def parse_and_validate_args(
             sys.exit(1)
         if isinstance(cfg_cn, str):
             args.access_common_name = cfg_cn
+        for key in ("access_team_domain", "access_aud"):
+            cfg_val = config.get(key)
+            if cfg_val is not None and not isinstance(cfg_val, str):
+                sys.stderr.write(
+                    f"error: config '{config_path}': '{key}' "
+                    "must be a string\n"
+                )
+                sys.exit(1)
+            if isinstance(cfg_val, str):
+                setattr(args, key, cfg_val)
+        args.access_team_domain = normalize_team_domain(
+            args.access_team_domain
+        )
     if args.shell is None:
         args.shell = "bash -c"
 
@@ -289,6 +309,15 @@ def parse_and_validate_args(
             if extra_path.is_dir():
                 args.extra_cwd_dirs.append(extra_path)
 
+    if args.access_common_name and not (
+        args.access_team_domain and args.access_aud
+    ):
+        log_line(
+            "warning: Access JWT signature verification is disabled: "
+            "access_team_domain and access_aud are not both set, so "
+            "the common_name check uses the unverified JWT payload. "
+            "Set both config values to enable signature verification"
+        )
     if args.access_common_name == DUMMY_ACCESS_COMMON_NAME:
         log_line(
             "warning: access_common_name is still the placeholder "
