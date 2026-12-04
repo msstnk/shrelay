@@ -521,30 +521,6 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
 
     raw_path = _q(query, "path")
     try:
-        target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=False, check_parent=False
-        )
-    except ValueError as exc:
-        raise ApiError(400, "invalid_path", str(exc))
-
-    try:
-        st = target.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        raise ApiError(404, "not_found", "file not found")
-    except OSError as exc:
-        raise ApiError(500, "io_error", f"failed to stat file: {exc}")
-
-    if stat.S_ISDIR(st.st_mode):
-        raise ApiError(400, "is_directory", "target path is a directory")
-
-    if st.st_size > state.max_file_bytes:
-        raise ApiError(
-            413,
-            "too_large",
-            f"file size exceeds limit ({state.max_file_bytes} bytes)",
-        )
-
-    try:
         fh = os.fdopen(
             open_beneath(
                 state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
@@ -553,7 +529,7 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         raise ApiError(404, "not_found", "file not found")
     except IsADirectoryError:
         raise ApiError(400, "is_directory", "target path is a directory")
@@ -590,10 +566,12 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
         await response.prepare(request)
 
         if start > 0:
-            fh.seek(start)
+            await asyncio.to_thread(fh.seek, start)
         remaining = length
         while remaining > 0:
-            chunk = fh.read(min(FILE_STREAM_CHUNK_SIZE, remaining))
+            chunk = await asyncio.to_thread(
+                fh.read, min(FILE_STREAM_CHUNK_SIZE, remaining)
+            )
             if not chunk:
                 break
             try:
@@ -611,76 +589,82 @@ async def _get_file_meta(request: web.Request) -> web.Response:
     state = _state(request)
     raw_path = _q(request.query, "path")
     try:
-        target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=False, check_parent=False
+        fd = open_beneath(
+            state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
-
-    try:
-        st = target.stat()
     except (FileNotFoundError, NotADirectoryError):
         raise ApiError(404, "not_found", "file not found")
     except OSError as exc:
-        raise ApiError(500, "io_error", f"failed to stat file: {exc}")
+        raise ApiError(500, "io_error", f"failed to open file: {exc}")
 
-    is_dir = stat.S_ISDIR(st.st_mode)
-
+    fst = os.fstat(fd)
+    is_dir = stat.S_ISDIR(fst.st_mode)
     sha256_hex: Optional[str] = None
-    if not is_dir:
-        hasher = hashlib.sha256()
-        try:
-            with os.fdopen(
-                open_beneath(
-                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
-                ),
-                "rb",
-            ) as fh:
+    if is_dir:
+        os.close(fd)
+    else:
+        with os.fdopen(fd, "rb") as fh:
+            hasher = hashlib.sha256()
+            try:
                 while True:
-                    chunk = fh.read(FILE_STREAM_CHUNK_SIZE)
+                    chunk = await asyncio.to_thread(
+                        fh.read, FILE_STREAM_CHUNK_SIZE
+                    )
                     if not chunk:
                         break
                     hasher.update(chunk)
-        except ValueError as exc:
-            raise ApiError(400, "invalid_path", str(exc))
-        except FileNotFoundError:
-            raise ApiError(404, "not_found", "file not found")
-        except OSError as exc:
-            raise ApiError(500, "io_error", f"failed to read file: {exc}")
-        sha256_hex = hasher.hexdigest()
+            except OSError as exc:
+                raise ApiError(
+                    500, "io_error", f"failed to read file: {exc}"
+                )
+            sha256_hex = hasher.hexdigest()
 
-    rel_path = target.relative_to(state.root_dir).as_posix()
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=False, check_parent=False
+        )
+        rel_path = target.relative_to(state.root_dir).as_posix()
+    except ValueError:
+        rel_path = raw_path or ""
     return _ok(
         {
             "path": rel_path,
-            "size": st.st_size,
-            "mtime": format_mtime_iso(st.st_mtime),
+            "size": fst.st_size,
+            "mtime": format_mtime_iso(fst.st_mtime),
             "sha256": sha256_hex,
             "is_dir": is_dir,
         }
     )
 
 
+def _list_dir_entries(dir_fd: int) -> list[dict[str, Any]]:
+    """Collect a directory listing from an open directory fd (sync)."""
+    entries: list[dict[str, Any]] = []
+    for name in os.listdir(dir_fd):
+        try:
+            est = os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
+        except OSError:
+            try:
+                est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+        entries.append(
+            {
+                "name": name,
+                "is_dir": stat.S_ISDIR(est.st_mode),
+                "size": est.st_size,
+                "mtime": format_mtime_iso(est.st_mtime),
+            }
+        )
+    entries.sort(key=lambda item: item["name"])
+    return entries
+
+
 async def _get_dir(request: web.Request) -> web.Response:
     state = _state(request)
     raw_path = _q(request.query, "path")
-    try:
-        target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=True, check_parent=False
-        )
-    except ValueError as exc:
-        raise ApiError(400, "invalid_path", str(exc))
-
-    try:
-        st = target.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        raise ApiError(404, "not_found", "directory not found")
-    except OSError as exc:
-        raise ApiError(500, "io_error", f"failed to stat directory: {exc}")
-
-    if not stat.S_ISDIR(st.st_mode):
-        raise ApiError(400, "invalid_path", "target path is not a directory")
-
     try:
         dir_fd = open_beneath(
             state.root_dir,
@@ -690,39 +674,20 @@ async def _get_dir(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         raise ApiError(404, "not_found", "directory not found")
+    except NotADirectoryError:
+        raise ApiError(400, "invalid_path", "target path is not a directory")
     except OSError as exc:
-        raise ApiError(
-            500, "io_error", f"failed to open directory: {exc}"
-        )
+        raise ApiError(500, "io_error", f"failed to open directory: {exc}")
 
-    entries: list[dict[str, Any]] = []
     try:
-        for name in os.listdir(dir_fd):
-            try:
-                est = os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
-            except OSError:
-                try:
-                    est = os.stat(
-                        name, dir_fd=dir_fd, follow_symlinks=False
-                    )
-                except OSError:
-                    continue
-            entries.append(
-                {
-                    "name": name,
-                    "is_dir": stat.S_ISDIR(est.st_mode),
-                    "size": est.st_size,
-                    "mtime": format_mtime_iso(est.st_mtime),
-                }
-            )
+        entries = await asyncio.to_thread(_list_dir_entries, dir_fd)
     except OSError as exc:
         raise ApiError(500, "io_error", f"failed to list directory: {exc}")
     finally:
         os.close(dir_fd)
 
-    entries.sort(key=lambda item: item["name"])
     return _ok({"entries": entries})
 
 
@@ -836,7 +801,9 @@ async def _put_file(request: web.Request) -> web.Response:
                     "rb",
                 ) as fh:
                     while True:
-                        chunk = fh.read(FILE_STREAM_CHUNK_SIZE)
+                        chunk = await asyncio.to_thread(
+                            fh.read, FILE_STREAM_CHUNK_SIZE
+                        )
                         if not chunk:
                             break
                         hasher_cur.update(chunk)
@@ -922,10 +889,10 @@ async def _put_file(request: web.Request) -> web.Response:
                 async for chunk in request.content.iter_any():
                     if not chunk:
                         continue
-                    fh.write(chunk)
+                    await asyncio.to_thread(fh.write, chunk)
                     hasher.update(chunk)
                     written += len(chunk)
-                fh.flush()
+                await asyncio.to_thread(fh.flush)
             if written != content_length:
                 raise EOFError("unexpected end of request body")
             if parent_fd >= 0:
@@ -1007,34 +974,39 @@ async def _patch(request: web.Request) -> web.Response:
             raise ApiError(400, "is_directory", "target path is a directory")
 
         try:
-            st = target.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            raise ApiError(404, "not_found", "file not found")
-        except OSError as exc:
-            raise ApiError(500, "io_error", f"failed to stat target: {exc}")
-
-        if stat.S_ISDIR(st.st_mode):
-            raise ApiError(400, "is_directory", "target path is a directory")
-
-        if st.st_size > state.max_file_bytes:
-            raise ApiError(
-                413,
-                "too_large",
-                f"file size exceeds limit ({state.max_file_bytes} bytes)",
-            )
-
-        try:
-            with os.fdopen(
+            fh = os.fdopen(
                 open_beneath(
                     state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
                 ),
                 "rb",
-            ) as fh:
-                raw = fh.read()
+            )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
+        except (FileNotFoundError, NotADirectoryError):
+            raise ApiError(404, "not_found", "file not found")
+        except IsADirectoryError:
+            raise ApiError(400, "is_directory", "target path is a directory")
         except OSError as exc:
-            raise ApiError(500, "io_error", f"failed to read file: {exc}")
+            raise ApiError(500, "io_error", f"failed to open file: {exc}")
+
+        with fh:
+            fst = os.fstat(fh.fileno())
+            if stat.S_ISDIR(fst.st_mode):
+                raise ApiError(
+                    400, "is_directory", "target path is a directory"
+                )
+            if fst.st_size > state.max_file_bytes:
+                raise ApiError(
+                    413,
+                    "too_large",
+                    f"file size exceeds limit ({state.max_file_bytes} bytes)",
+                )
+            try:
+                raw = await asyncio.to_thread(fh.read)
+            except OSError as exc:
+                raise ApiError(
+                    500, "io_error", f"failed to read file: {exc}"
+                )
 
         if expected_sha256 is not None:
             actual_sha = hashlib.sha256(raw).hexdigest()
@@ -1047,7 +1019,7 @@ async def _patch(request: web.Request) -> web.Response:
                 )
 
         try:
-            file_text = raw.decode("utf-8")
+            file_text = await asyncio.to_thread(raw.decode, "utf-8")
         except UnicodeDecodeError:
             raise ApiError(400, "invalid_file", "file is not valid UTF-8")
 
@@ -1059,12 +1031,14 @@ async def _patch(request: web.Request) -> web.Response:
             )
 
         try:
-            new_text, patch_stats = apply_unified_diff(file_text, diff_text)
+            new_text, patch_stats = await asyncio.to_thread(
+                apply_unified_diff, file_text, diff_text
+            )
         except PatchError as exc:
             status_code = 400 if exc.code == "invalid_diff" else 409
             raise ApiError(status_code, exc.code, exc.message)
 
-        new_raw = new_text.encode("utf-8")
+        new_raw = await asyncio.to_thread(new_text.encode, "utf-8")
         if len(new_raw) > state.max_file_bytes:
             raise ApiError(
                 413,
@@ -1084,7 +1058,8 @@ async def _patch(request: web.Request) -> web.Response:
             )
 
         tmp_name = f".{base_name}.shrelay-tmp-{uuid.uuid4().hex}"
-        try:
+
+        def _write_patched() -> None:
             if parent_fd >= 0:
                 tmp_fd = os.open(
                     tmp_name,
@@ -1092,9 +1067,9 @@ async def _patch(request: web.Request) -> web.Response:
                     0o644,
                     dir_fd=parent_fd,
                 )
-                with os.fdopen(tmp_fd, "wb") as fh:
-                    fh.write(new_raw)
-                    fh.flush()
+                with os.fdopen(tmp_fd, "wb") as out:
+                    out.write(new_raw)
+                    out.flush()
                 os.replace(
                     tmp_name,
                     base_name,
@@ -1103,10 +1078,13 @@ async def _patch(request: web.Request) -> web.Response:
                 )
             else:
                 tmp_path = target.parent / tmp_name
-                with open(tmp_path, "wb") as fh:
-                    fh.write(new_raw)
-                    fh.flush()
+                with open(tmp_path, "wb") as out:
+                    out.write(new_raw)
+                    out.flush()
                 os.replace(tmp_path, target)
+
+        try:
+            await asyncio.to_thread(_write_patched)
         except OSError as exc:
             try:
                 if parent_fd >= 0:

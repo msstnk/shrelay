@@ -308,6 +308,11 @@ def parse_and_validate_args(
             extra_path = Path(entry).expanduser().resolve()
             if extra_path.is_dir():
                 args.extra_cwd_dirs.append(extra_path)
+        log_line(
+            f"created config file {str(config_path)!r}; exiting. "
+            "Edit the config file, then start shrelay again"
+        )
+        sys.exit(0)
 
     if args.access_common_name and not (
         args.access_team_domain and args.access_aud
