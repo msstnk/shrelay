@@ -34,8 +34,10 @@ user, with no second barrier left.
 
 ## Configuration
 
-On first start the daemon creates `~/.config/shrelay.json` (mode 600)
-with a randomly generated `auth_token`. Every request must carry it as
+The daemon's first start creates `~/.config/shrelay.json` (mode 600)
+with a randomly generated `auth_token` and then exits, so the file
+can be edited before the daemon serves anything. Every later start
+finds the file in place and starts serving. Every request must carry it as
 `Authorization: Bearer <auth_token>`. The same file holds:
 
 - `cwd` - the root directory: the file API is confined to it, and it is
@@ -60,7 +62,7 @@ with a randomly generated `auth_token`. Every request must carry it as
   One team domain, as a bare host (`example.cloudflareaccess.com`)
   or a full `https://` URL. Unless both values are set, signature
   verification stays off and the `common_name` check uses the
-  unverified JWT payload, as before
+  unverified JWT payload
 
 Command line arguments (`--config`, `--cwd`, `--shell`, `--host`,
 `--port`, and others; see `--help`) override the config file, which
@@ -77,18 +79,21 @@ application (with cloudflared) in front of the daemon.
    specifies that service token with the action "Service Auth". The
    token's Client ID is shown on the Service Token page; that is the
    value for `access_common_name` in the daemon config.
-2. Start the daemon:
+2. Start the daemon once:
 
    ```
    uv run -m shrelay --cwd ~/work
    ```
 
-   It binds 127.0.0.1:8765 by default. The first start creates
-   `~/.config/shrelay.json` with a generated `auth_token`.
-3. Write the Client ID from step 1 into `access_common_name` in
-   `shrelay.json` and restart the daemon, so the common_name check
-   (see Configuration) is enabled. If you did not note the Client ID
-   in step 1, skip this step for now: step 5 shows the same value.
+   The first start only creates `~/.config/shrelay.json` with a
+   generated `auth_token` and exits again.
+3. Edit `shrelay.json`: write the Client ID from step 1 into
+   `access_common_name`, so the common_name check (see Configuration)
+   is enabled, and add `access_team_domain` and `access_aud` if you
+   want JWT signature verification. Then start the daemon again; it
+   now binds 127.0.0.1:8765 and serves. If you did not note the
+   Client ID in step 1, skip that part for now: step 5 shows the
+   same value.
 4. Tell Muse: "Set up a custom connector for my shrelay daemon
    (https://github.com/msstnk/shrelay)." Giving Muse the repository
    URL lets it read what shrelay is instead of having to ask.
@@ -98,7 +103,10 @@ application (with cloudflared) in front of the daemon.
 5. Once Muse can call the daemon, its access log in your terminal
    shows the Access service token's Client ID
    (`access_common_name=...`). If you skipped step 3, write that
-   value into `shrelay.json` now and restart the daemon.
+   value into `shrelay.json` now and restart the daemon. If the
+   value in the config is wrong, requests are rejected instead and
+   the daemon log's access-denied line shows the presented
+   `common_name`, which is the same value.
 
 Run the daemon only while you are supervising the machine. It is not
 a system service and is not meant to run unattended.
