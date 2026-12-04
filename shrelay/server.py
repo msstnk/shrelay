@@ -20,7 +20,12 @@ from typing import Any, Optional
 from aiohttp import web
 from aiohttp.web_exceptions import HTTPException
 
-from .auth import decode_access_jwt_claims, reverse_hostname
+from .auth import (
+    AccessJwtError,
+    AccessJwtVerifier,
+    decode_access_jwt_claims,
+    reverse_hostname,
+)
 from .locks import PathLockManager
 from .patching import PatchError, _is_sha256_hex, apply_unified_diff
 from .paths import (
@@ -78,6 +83,7 @@ class DaemonState:
     auth_token: str
     extra_cwd_dirs: list
     access_common_name: str
+    access_verifier: Optional[AccessJwtVerifier] = None
     path_locks: PathLockManager = field(default_factory=PathLockManager)
 
 
@@ -168,9 +174,21 @@ async def auth_middleware(request: web.Request, handler):
 
     expected_cn = state.access_common_name
     if expected_cn:
-        claims = decode_access_jwt_claims(
-            request.headers.get("Cf-Access-Jwt-Assertion")
-        )
+        jwt_header = request.headers.get("Cf-Access-Jwt-Assertion")
+        if state.access_verifier is not None:
+            try:
+                claims = await asyncio.to_thread(
+                    state.access_verifier.verify, jwt_header
+                )
+            except AccessJwtError as exc:
+                log_line(f"access denied: JWT verification failed ({exc})")
+                return _error_response(
+                    403,
+                    "access_jwt_invalid",
+                    "Cloudflare Access JWT failed verification",
+                )
+        else:
+            claims = decode_access_jwt_claims(jwt_header)
         actual_cn = claims.get("common_name")
         if not isinstance(actual_cn, str) or not hmac.compare_digest(
             actual_cn.encode("utf-8"), expected_cn.encode("utf-8")
@@ -1126,6 +1144,8 @@ def create_app(
     auth_token: str,
     extra_cwd_dirs: list,
     access_common_name: str,
+    access_team_domain: str = "",
+    access_aud: str = "",
 ) -> web.Application:
     app = web.Application(
         middlewares=[error_middleware, auth_middleware],
@@ -1141,6 +1161,11 @@ def create_app(
         auth_token=auth_token,
         extra_cwd_dirs=extra_cwd_dirs,
         access_common_name=access_common_name,
+        access_verifier=(
+            AccessJwtVerifier(access_team_domain, access_aud)
+            if access_team_domain and access_aud
+            else None
+        ),
     )
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/whoami", _whoami)

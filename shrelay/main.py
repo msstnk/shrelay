@@ -49,6 +49,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         auth_token=args.auth_token,
         extra_cwd_dirs=args.extra_cwd_dirs,
         access_common_name=args.access_common_name,
+        access_team_domain=args.access_team_domain,
+        access_aud=args.access_aud,
     )
 
     if not openat2_available():
@@ -63,7 +65,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         f"started bind={args.host}:{args.port} cwd={str(root_dir)!r} "
         f"shell={args.shell!r} no_new_privs=1 allow_cidr={[str(n) for n in allow_networks]} "
         f"config={args.config_path!r} auth=bearer "
-        f"extra_cwd_dirs={[str(p) for p in args.extra_cwd_dirs]}"
+        f"extra_cwd_dirs={[str(p) for p in args.extra_cwd_dirs]} "
+        f"jwt_verify={'on' if (args.access_team_domain and args.access_aud) else 'off'}"
     )
 
     async def _on_shutdown(_app: web.Application) -> None:

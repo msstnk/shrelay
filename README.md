@@ -50,6 +50,17 @@ with a randomly generated `auth_token`. Every request must carry it as
   the placeholder `YOUR_ACCESS_TOKEN_ID`, which matches nothing:
   replace it with the real Client ID, or set it to an empty string to
   disable this check
+- `access_team_domain` and `access_aud` - when both are set, the
+  daemon verifies the Access JWT itself before trusting any claim:
+  the RS256 signature is checked against the signing keys published
+  at `<access_team_domain>/cdn-cgi/access/certs` (the JWT header's
+  `kid` selects the key), and `iss`, `aud` and `exp` must match the
+  team domain, the Access application's Application Audience (AUD)
+  tag, and the current time. `access_team_domain` is the Cloudflare
+  One team domain, as a bare host (`example.cloudflareaccess.com`)
+  or a full `https://` URL. Unless both values are set, signature
+  verification stays off and the `common_name` check uses the
+  unverified JWT payload, as before
 
 Command line arguments (`--config`, `--cwd`, `--shell`, `--host`,
 `--port`, and others; see `--help`) override the config file, which
@@ -142,9 +153,15 @@ For what the daemon can do, see the API section above.
   swapping a path component for a symlink. On hosts without
   openat2 the daemon falls back to resolving paths in userspace
   first and logs a warning at startup.
-- The `access_common_name` check catches a misconfigured Access
-  application that lets unauthenticated requests through. It does not
-  help if the service token secret itself has leaked.
+- The `access_common_name` check pins the caller to one Access
+  service token. With `access_team_domain` and `access_aud` also set,
+  the JWT's signature and its `iss` / `aud` / `exp` claims are
+  verified first, so a forged `Cf-Access-Jwt-Assertion` header is
+  rejected even by a request that reaches the daemon without going
+  through Access. Unless both values are set, the check reads the
+  unverified payload and only catches a misconfigured Access
+  application that lets unauthenticated requests through; it does
+  not help if the service token secret itself has leaked.
 - This software has not been audited. Use it at your own risk.
 
 ## Authorship
