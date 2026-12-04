@@ -1,0 +1,1159 @@
+"""aiohttp application: auth middleware and all endpoint handlers.
+
+Behavior mirrors the former single-file http.server implementation.
+Errors use the JSON form {"error": {"code", "message"}} throughout.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import stat
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from aiohttp import web
+from aiohttp.web_exceptions import HTTPException
+
+from .auth import decode_access_jwt_claims, reverse_hostname
+from .locks import PathLockManager
+from .patching import PatchError, _is_sha256_hex, apply_unified_diff
+from .paths import (
+    mkdirs_beneath,
+    open_beneath,
+    open_parent_beneath,
+    resolve_exec_cwd,
+    resolve_transfer_path,
+)
+from .sessions import SessionManager
+from .util import (
+    ALLOWED_SIGNALS,
+    DEFAULT_TAIL_LINES,
+    FILE_STREAM_CHUNK_SIZE,
+    MAX_REQUEST_BODY_BYTES,
+    REQUEST_IO_TIMEOUT_SEC,
+    format_mtime_iso,
+    log_line,
+    normalize_ip,
+)
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _error_response(status: int, code: str, message: str) -> web.Response:
+    return web.json_response(
+        {"error": {"code": code, "message": message}},
+        status=status,
+        dumps=_dumps,
+    )
+
+
+def _ok(payload: dict[str, Any], status: int = 200) -> web.Response:
+    return web.json_response(payload, status=status, dumps=_dumps)
+
+
+@dataclass
+class DaemonState:
+    manager: SessionManager
+    allow_networks: list
+    default_wait: float
+    max_wait: float
+    root_dir: Path
+    max_file_bytes: int
+    auth_token: str
+    extra_cwd_dirs: list
+    access_common_name: str
+    path_locks: PathLockManager = field(default_factory=PathLockManager)
+
+
+def _state(request: web.Request) -> DaemonState:
+    return request.app["state"]
+
+
+def _client_info(request: web.Request) -> dict[str, Any]:
+    claims = decode_access_jwt_claims(request.headers.get("Cf-Access-Jwt-Assertion"))
+    cf_ip = request.headers.get("CF-Connecting-IP")
+    peer_ip = request.remote or ""
+    source_ip = cf_ip or peer_ip
+    return {
+        "peer_ip": peer_ip,
+        "cf_connecting_ip": cf_ip,
+        "cf_ipcountry": request.headers.get("CF-IPCountry"),
+        "cf_ray": request.headers.get("CF-Ray"),
+        "access_common_name": claims.get("common_name"),
+        "access_email": claims.get("email"),
+        "access_country": claims.get("country"),
+        "source_hostname": reverse_hostname(source_ip),
+    }
+
+
+def _log_access(request: web.Request) -> None:
+    info = _client_info(request)
+    fields = [f"access method={request.method}", f"path={request.path_qs}"]
+    for key in (
+        "cf_connecting_ip",
+        "peer_ip",
+        "cf_ipcountry",
+        "access_common_name",
+        "access_email",
+        "source_hostname",
+    ):
+        value = info.get(key)
+        if value:
+            fields.append(f"{key}={value}")
+    log_line(" ".join(fields))
+
+
+@web.middleware
+async def error_middleware(request: web.Request, handler):
+    try:
+        return await handler(request)
+    except ApiError as exc:
+        return _error_response(exc.status, exc.code, exc.message)
+    except HTTPException as exc:
+        if exc.status == 404:
+            return _error_response(404, "not_found", "endpoint not found")
+        if exc.status == 405:
+            return _error_response(405, "method_not_allowed", "method not allowed")
+        if exc.status == 413:
+            return _error_response(413, "payload_too_large", "request body too large")
+        if exc.status == 400:
+            return _error_response(400, "invalid_request", "bad request")
+        raise
+
+
+@web.middleware
+async def auth_middleware(request: web.Request, handler):
+    state = _state(request)
+
+    if state.allow_networks:
+        try:
+            client_ip = normalize_ip(request.remote or "")
+        except ValueError:
+            return _error_response(403, "forbidden", "client IP not allowed")
+        allowed = any(
+            client_ip.version == net.version and client_ip in net
+            for net in state.allow_networks
+        )
+        if not allowed:
+            return _error_response(403, "forbidden", "client IP not allowed")
+
+    header = request.headers.get("Authorization")
+    authorized = False
+    if header is not None:
+        scheme, sep, token = header.partition(" ")
+        if sep and scheme == "Bearer" and hmac.compare_digest(
+            token.encode("utf-8"), state.auth_token.encode("utf-8")
+        ):
+            authorized = True
+    if not authorized:
+        return _error_response(
+            401, "unauthorized", "missing or invalid bearer token"
+        )
+
+    expected_cn = state.access_common_name
+    if expected_cn:
+        claims = decode_access_jwt_claims(
+            request.headers.get("Cf-Access-Jwt-Assertion")
+        )
+        actual_cn = claims.get("common_name")
+        if not isinstance(actual_cn, str) or not hmac.compare_digest(
+            actual_cn.encode("utf-8"), expected_cn.encode("utf-8")
+        ):
+            log_line(
+                "access denied: common_name mismatch "
+                f"(presented {actual_cn!r})"
+            )
+            return _error_response(
+                403,
+                "access_identity_mismatch",
+                "Cloudflare Access common_name does not match config",
+            )
+
+    _log_access(request)
+    return await handler(request)
+
+
+def _raw_header(request: web.Request, name: str) -> Optional[str]:
+    lname = name.lower().encode("ascii")
+    for key, value in request.raw_headers:
+        if key.lower() == lname:
+            return value.decode("iso-8859-1")
+    return None
+
+
+def _has_raw_header(request: web.Request, name: str) -> bool:
+    return _raw_header(request, name) is not None
+
+
+async def _read_json_body(
+    request: web.Request, allow_empty: bool = False
+) -> dict[str, Any]:
+    """Read and parse a JSON object body up to MAX_REQUEST_BODY_BYTES."""
+    te_value = (_raw_header(request, "Transfer-Encoding") or "").lower()
+    has_cl = _has_raw_header(request, "Content-Length")
+
+    if "chunked" in te_value and has_cl:
+        raise ApiError(
+            400,
+            "invalid_request",
+            "Content-Length must not be sent with chunked Transfer-Encoding",
+        )
+
+    try:
+        raw = await asyncio.wait_for(
+            request.read(), timeout=REQUEST_IO_TIMEOUT_SEC
+        )
+    except asyncio.TimeoutError:
+        raise ApiError(400, "invalid_request", "request body read timed out")
+    if len(raw) > MAX_REQUEST_BODY_BYTES:
+        raise ApiError(413, "payload_too_large", "request body exceeds 1 MiB")
+
+    if not raw:
+        if allow_empty:
+            return {}
+        raise ApiError(400, "invalid_json", "request body must be JSON")
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ApiError(400, "invalid_json", "invalid JSON body")
+
+    if not isinstance(parsed, dict):
+        raise ApiError(400, "invalid_request", "JSON body must be an object")
+
+    return parsed
+
+
+def _q(query, name: str) -> Optional[str]:
+    vals = query.getall(name, None)
+    if not vals:
+        return None
+    return vals[-1]
+
+
+async def _healthz(request: web.Request) -> web.Response:
+    return _ok({"ok": True})
+
+
+async def _whoami(request: web.Request) -> web.Response:
+    return _ok(_client_info(request))
+
+
+async def _list_sessions(request: web.Request) -> web.Response:
+    state = _state(request)
+    return _ok({"sessions": state.manager.list_sessions()})
+
+
+async def _get_session(request: web.Request) -> web.Response:
+    state = _state(request)
+    session = state.manager.get_session(request.match_info["session_id"])
+    if session is None:
+        raise ApiError(404, "not_found", "session not found")
+    query = request.query
+
+    has_tail = "tail" in query
+    has_from = "from" in query
+    has_lines = "lines" in query
+    from_raw = _q(query, "from")
+    lines_raw = _q(query, "lines")
+    tail_raw = _q(query, "tail")
+
+    if has_tail and (has_from or has_lines):
+        raise ApiError(
+            400, "invalid_query", "tail cannot be combined with from/lines"
+        )
+    if has_lines and not has_from:
+        raise ApiError(400, "invalid_query", "lines requires from")
+
+    if from_raw is not None:
+        try:
+            from_val = int(from_raw)
+        except ValueError:
+            raise ApiError(400, "invalid_query", "from must be an integer >= 1")
+        if from_val < 1:
+            raise ApiError(400, "invalid_query", "from must be >= 1")
+
+        lines_val = DEFAULT_TAIL_LINES
+        if lines_raw is not None:
+            try:
+                lines_val = int(lines_raw)
+            except ValueError:
+                raise ApiError(
+                    400, "invalid_query", "lines must be a non-negative integer"
+                )
+            if lines_val < 0:
+                raise ApiError(400, "invalid_query", "lines must be >= 0")
+
+        return _ok(
+            session.get_output_payload(from_line=from_val, lines_count=lines_val)
+        )
+
+    tail_val = DEFAULT_TAIL_LINES
+    if tail_raw is not None:
+        try:
+            tail_val = int(tail_raw)
+        except ValueError:
+            raise ApiError(
+                400, "invalid_query", "tail must be a non-negative integer"
+            )
+        if tail_val < 0:
+            raise ApiError(400, "invalid_query", "tail must be >= 0")
+
+    return _ok(session.get_output_payload(tail=tail_val))
+
+
+async def _delete_session(request: web.Request) -> web.Response:
+    state = _state(request)
+    result = state.manager.delete_session(request.match_info["session_id"])
+    if result == "not_found":
+        raise ApiError(404, "not_found", "session not found")
+    if result == "running":
+        raise ApiError(
+            409, "session_running", "cannot delete a running session"
+        )
+    return _ok({"deleted": True})
+
+
+async def _exec(request: web.Request) -> web.Response:
+    state = _state(request)
+    body = await _read_json_body(request, allow_empty=False)
+
+    command = body.get("command")
+    if not isinstance(command, str) or command == "":
+        raise ApiError(
+            400, "invalid_command", "command must be a non-empty string"
+        )
+
+    wait_sec_raw = body.get("wait_sec")
+    if wait_sec_raw is None:
+        wait_sec = state.default_wait
+    else:
+        if isinstance(wait_sec_raw, bool) or not isinstance(
+            wait_sec_raw, (int, float)
+        ):
+            raise ApiError(400, "invalid_wait_sec", "wait_sec must be a number")
+        if wait_sec_raw < 0:
+            raise ApiError(400, "invalid_wait_sec", "wait_sec must be >= 0")
+        wait_sec = float(wait_sec_raw)
+    wait_sec = min(wait_sec, state.max_wait)
+
+    cwd_raw = body.get("cwd")
+    cwd: Optional[str] = None
+    if cwd_raw is not None:
+        if not isinstance(cwd_raw, str):
+            raise ApiError(400, "invalid_cwd", "cwd must be a string")
+        resolved_cwd = resolve_exec_cwd(
+            state.root_dir, state.extra_cwd_dirs, cwd_raw
+        )
+        if resolved_cwd is None:
+            raise ApiError(
+                400,
+                "invalid_cwd",
+                "cwd must be an existing directory under the root "
+                "directory or an allowed extra directory",
+            )
+        cwd = str(resolved_cwd)
+
+    env_raw = body.get("env")
+    env: Optional[dict[str, str]] = None
+    if env_raw is not None:
+        if not isinstance(env_raw, dict):
+            raise ApiError(
+                400, "invalid_env", "env must be an object of string values"
+            )
+        for k, v in env_raw.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ApiError(
+                    400,
+                    "invalid_env",
+                    "env keys and values must all be strings",
+                )
+        env = env_raw
+
+    try:
+        session = state.manager.create_session(command=command, cwd=cwd, env=env)
+    except OverflowError:
+        raise ApiError(
+            429,
+            "too_many_sessions",
+            "maximum concurrent running sessions reached",
+        )
+    except OSError as exc:
+        raise ApiError(500, "spawn_failed", f"failed to start process: {exc}")
+
+    if wait_sec > 0:
+        await asyncio.to_thread(session.done_event.wait, wait_sec)
+
+    return _ok(session.get_output_payload(tail=DEFAULT_TAIL_LINES))
+
+
+async def _input(request: web.Request) -> web.Response:
+    state = _state(request)
+    session = state.manager.get_session(request.match_info["session_id"])
+    if session is None:
+        raise ApiError(404, "not_found", "session not found")
+
+    body = await _read_json_body(request, allow_empty=False)
+
+    data = body.get("data", "")
+    eof = body.get("eof", False)
+    if not isinstance(data, str):
+        raise ApiError(400, "invalid_request", "data must be a string")
+    if not isinstance(eof, bool):
+        raise ApiError(400, "invalid_request", "eof must be a boolean")
+    if "data" not in body and "eof" not in body:
+        raise ApiError(
+            400,
+            "invalid_request",
+            "at least one of data or eof is required",
+        )
+
+    try:
+        session.write_stdin(data=data, eof=eof)
+    except RuntimeError:
+        raise ApiError(409, "session_exited", "session has already exited")
+    except (BrokenPipeError, OSError):
+        raise ApiError(409, "broken_pipe", "stdin pipe is broken or closed")
+
+    return _ok(session.to_dict())
+
+
+async def _signal(request: web.Request) -> web.Response:
+    state = _state(request)
+    session = state.manager.get_session(request.match_info["session_id"])
+    if session is None:
+        raise ApiError(404, "not_found", "session not found")
+
+    body = await _read_json_body(request, allow_empty=False)
+
+    sig_name = body.get("signal")
+    if not isinstance(sig_name, str) or sig_name not in ALLOWED_SIGNALS:
+        raise ApiError(
+            400,
+            "invalid_signal",
+            "signal must be one of INT, TERM, KILL, HUP",
+        )
+
+    try:
+        session.send_signal(ALLOWED_SIGNALS[sig_name])
+    except RuntimeError:
+        raise ApiError(409, "session_exited", "session has already exited")
+
+    return _ok(session.to_dict())
+
+
+async def _kill(request: web.Request) -> web.Response:
+    state = _state(request)
+    session = state.manager.get_session(request.match_info["session_id"])
+    if session is None:
+        raise ApiError(404, "not_found", "session not found")
+
+    await _read_json_body(request, allow_empty=True)
+
+    try:
+        info = await asyncio.to_thread(state.manager.kill_session, session)
+    except RuntimeError:
+        raise ApiError(409, "session_exited", "session has already exited")
+
+    return _ok(info)
+
+
+async def _get_file(request: web.Request) -> web.StreamResponse:
+    state = _state(request)
+    query = request.query
+
+    offset: Optional[int] = None
+    limit: Optional[int] = None
+    offset_raw = _q(query, "offset")
+    if offset_raw is not None:
+        try:
+            offset = int(offset_raw)
+        except ValueError:
+            raise ApiError(
+                400, "invalid_query", "offset must be a non-negative integer"
+            )
+        if offset < 0:
+            raise ApiError(400, "invalid_query", "offset must be >= 0")
+    limit_raw = _q(query, "limit")
+    if limit_raw is not None:
+        try:
+            limit = int(limit_raw)
+        except ValueError:
+            raise ApiError(
+                400, "invalid_query", "limit must be a positive integer"
+            )
+        if limit <= 0:
+            raise ApiError(400, "invalid_query", "limit must be >= 1")
+
+    raw_path = _q(query, "path")
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=False, check_parent=False
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+
+    try:
+        st = target.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise ApiError(404, "not_found", "file not found")
+    except OSError as exc:
+        raise ApiError(500, "io_error", f"failed to stat file: {exc}")
+
+    if stat.S_ISDIR(st.st_mode):
+        raise ApiError(400, "is_directory", "target path is a directory")
+
+    if st.st_size > state.max_file_bytes:
+        raise ApiError(
+            413,
+            "too_large",
+            f"file size exceeds limit ({state.max_file_bytes} bytes)",
+        )
+
+    try:
+        fh = os.fdopen(
+            open_beneath(
+                state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+            ),
+            "rb",
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+    except FileNotFoundError:
+        raise ApiError(404, "not_found", "file not found")
+    except IsADirectoryError:
+        raise ApiError(400, "is_directory", "target path is a directory")
+    except OSError as exc:
+        raise ApiError(500, "io_error", f"failed to open file: {exc}")
+
+    try:
+        fst = os.fstat(fh.fileno())
+        if stat.S_ISDIR(fst.st_mode):
+            raise ApiError(400, "is_directory", "target path is a directory")
+        size = fst.st_size
+        if size > state.max_file_bytes:
+            raise ApiError(
+                413,
+                "too_large",
+                f"file size exceeds limit ({state.max_file_bytes} bytes)",
+            )
+
+        start = offset if offset is not None else 0
+        if size > 0 and start >= size:
+            raise ApiError(
+                416, "range_not_satisfiable", "offset exceeds file size"
+            )
+        end = size
+        if limit is not None:
+            end = min(size, start + limit)
+        length = end - start
+
+        headers = {"Content-Type": "application/octet-stream"}
+        if (offset is not None or limit is not None) and length > 0:
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
+        response = web.StreamResponse(status=200, headers=headers)
+        response.content_length = length
+        await response.prepare(request)
+
+        if start > 0:
+            fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(FILE_STREAM_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            try:
+                await response.write(chunk)
+            except (ConnectionResetError, asyncio.CancelledError):
+                break
+            remaining -= len(chunk)
+        await response.write_eof()
+        return response
+    finally:
+        fh.close()
+
+
+async def _get_file_meta(request: web.Request) -> web.Response:
+    state = _state(request)
+    raw_path = _q(request.query, "path")
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=False, check_parent=False
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+
+    try:
+        st = target.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise ApiError(404, "not_found", "file not found")
+    except OSError as exc:
+        raise ApiError(500, "io_error", f"failed to stat file: {exc}")
+
+    is_dir = stat.S_ISDIR(st.st_mode)
+
+    sha256_hex: Optional[str] = None
+    if not is_dir:
+        hasher = hashlib.sha256()
+        try:
+            with os.fdopen(
+                open_beneath(
+                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+                ),
+                "rb",
+            ) as fh:
+                while True:
+                    chunk = fh.read(FILE_STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+        except FileNotFoundError:
+            raise ApiError(404, "not_found", "file not found")
+        except OSError as exc:
+            raise ApiError(500, "io_error", f"failed to read file: {exc}")
+        sha256_hex = hasher.hexdigest()
+
+    rel_path = target.relative_to(state.root_dir).as_posix()
+    return _ok(
+        {
+            "path": rel_path,
+            "size": st.st_size,
+            "mtime": format_mtime_iso(st.st_mtime),
+            "sha256": sha256_hex,
+            "is_dir": is_dir,
+        }
+    )
+
+
+async def _get_dir(request: web.Request) -> web.Response:
+    state = _state(request)
+    raw_path = _q(request.query, "path")
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=True, check_parent=False
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+
+    try:
+        st = target.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        raise ApiError(404, "not_found", "directory not found")
+    except OSError as exc:
+        raise ApiError(500, "io_error", f"failed to stat directory: {exc}")
+
+    if not stat.S_ISDIR(st.st_mode):
+        raise ApiError(400, "invalid_path", "target path is not a directory")
+
+    try:
+        dir_fd = open_beneath(
+            state.root_dir,
+            raw_path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+            allow_empty=True,
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+    except (FileNotFoundError, NotADirectoryError):
+        raise ApiError(404, "not_found", "directory not found")
+    except OSError as exc:
+        raise ApiError(
+            500, "io_error", f"failed to open directory: {exc}"
+        )
+
+    entries: list[dict[str, Any]] = []
+    try:
+        for name in os.listdir(dir_fd):
+            try:
+                est = os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
+            except OSError:
+                try:
+                    est = os.stat(
+                        name, dir_fd=dir_fd, follow_symlinks=False
+                    )
+                except OSError:
+                    continue
+            entries.append(
+                {
+                    "name": name,
+                    "is_dir": stat.S_ISDIR(est.st_mode),
+                    "size": est.st_size,
+                    "mtime": format_mtime_iso(est.st_mtime),
+                }
+            )
+    except OSError as exc:
+        raise ApiError(500, "io_error", f"failed to list directory: {exc}")
+    finally:
+        os.close(dir_fd)
+
+    entries.sort(key=lambda item: item["name"])
+    return _ok({"entries": entries})
+
+
+async def _put_file(request: web.Request) -> web.Response:
+    state = _state(request)
+    query = request.query
+
+    if _has_raw_header(request, "Transfer-Encoding"):
+        raise ApiError(
+            400,
+            "invalid_request",
+            "Transfer-Encoding is not supported for file upload; "
+            "use Content-Length",
+        )
+
+    raw_path = _q(query, "path")
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=False, check_parent=True
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+
+    overwrite = True
+    ow_raw = _q(query, "overwrite")
+    if ow_raw is not None:
+        ow_val = ow_raw.lower()
+        if ow_val == "true":
+            overwrite = True
+        elif ow_val == "false":
+            overwrite = False
+        else:
+            raise ApiError(
+                400, "invalid_query", "overwrite must be 'true' or 'false'"
+            )
+
+    expected_sha256: Optional[str] = None
+    cand = _q(query, "expected_sha256")
+    if cand is not None:
+        if not _is_sha256_hex(cand):
+            raise ApiError(
+                400,
+                "invalid_query",
+                "expected_sha256 must be a 64-char hex string",
+            )
+        expected_sha256 = cand.lower()
+
+    content_length_hdr = request.headers.get("Content-Length")
+    if content_length_hdr is None:
+        raise ApiError(411, "length_required", "Content-Length header is required")
+    try:
+        content_length = int(content_length_hdr)
+    except ValueError:
+        raise ApiError(400, "invalid_request", "invalid Content-Length")
+    if content_length < 0:
+        raise ApiError(400, "invalid_request", "invalid Content-Length")
+    if content_length > state.max_file_bytes:
+        raise ApiError(
+            413,
+            "too_large",
+            f"file size exceeds limit ({state.max_file_bytes} bytes)",
+        )
+
+    if target == state.root_dir:
+        raise ApiError(400, "is_directory", "target path is a directory")
+
+    with state.path_locks.acquire(target):
+        try:
+            target = resolve_transfer_path(
+                state.root_dir, raw_path, allow_empty=False, check_parent=True
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+
+        if target == state.root_dir:
+            raise ApiError(400, "is_directory", "target path is a directory")
+
+        existed = False
+        try:
+            st = target.stat()
+            if stat.S_ISDIR(st.st_mode):
+                raise ApiError(
+                    400, "is_directory", "target path is a directory"
+                )
+            existed = True
+        except FileNotFoundError:
+            if target.is_symlink():
+                existed = True
+        except NotADirectoryError:
+            raise ApiError(
+                400, "invalid_path", "parent component is not a directory"
+            )
+        except OSError as exc:
+            raise ApiError(500, "io_error", f"failed to stat target: {exc}")
+
+        if expected_sha256 is not None:
+            if not existed:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    "file does not exist; cannot verify expected_sha256",
+                )
+            hasher_cur = hashlib.sha256()
+            try:
+                with os.fdopen(
+                    open_beneath(
+                        state.root_dir,
+                        raw_path,
+                        os.O_RDONLY | os.O_CLOEXEC,
+                    ),
+                    "rb",
+                ) as fh:
+                    while True:
+                        chunk = fh.read(FILE_STREAM_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        hasher_cur.update(chunk)
+            except ValueError as exc:
+                raise ApiError(400, "invalid_path", str(exc))
+            except FileNotFoundError:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    "file does not exist; cannot verify expected_sha256",
+                )
+            except OSError as exc:
+                raise ApiError(500, "io_error", f"failed to read target: {exc}")
+            actual_sha = hasher_cur.hexdigest()
+            if actual_sha != expected_sha256:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    f"sha256 mismatch: expected {expected_sha256}, "
+                    f"actual {actual_sha}",
+                )
+
+        if existed and not overwrite:
+            raise ApiError(
+                409, "conflict", "file already exists and overwrite is false"
+            )
+
+        parent_rel = target.parent.relative_to(state.root_dir).as_posix()
+        try:
+            mkdirs_beneath(
+                state.root_dir, None if parent_rel == "." else parent_rel
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+        except NotADirectoryError:
+            raise ApiError(
+                400, "invalid_path", "parent path is not a directory"
+            )
+        except OSError as exc:
+            raise ApiError(
+                500, "io_error", f"failed to create parent directory: {exc}"
+            )
+
+        try:
+            parent_fd, base_name = open_parent_beneath(
+                state.root_dir, raw_path
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+        except OSError as exc:
+            raise ApiError(
+                500, "io_error", f"failed to open parent directory: {exc}"
+            )
+
+        tmp_name = f".{base_name}.shrelay-tmp-{uuid.uuid4().hex}"
+        hasher = hashlib.sha256()
+        written = 0
+
+        def _discard_tmp() -> None:
+            try:
+                if parent_fd >= 0:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                else:
+                    os.unlink(target.parent / tmp_name)
+            except OSError:
+                pass
+
+        try:
+            if parent_fd >= 0:
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                    0o644,
+                    dir_fd=parent_fd,
+                )
+            else:
+                tmp_fd = os.open(
+                    target.parent / tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                    0o644,
+                )
+            with os.fdopen(tmp_fd, "wb") as fh:
+                async for chunk in request.content.iter_any():
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    written += len(chunk)
+                fh.flush()
+            if written != content_length:
+                raise EOFError("unexpected end of request body")
+            if parent_fd >= 0:
+                os.replace(
+                    tmp_name,
+                    base_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+            else:
+                os.replace(target.parent / tmp_name, target)
+        except EOFError:
+            _discard_tmp()
+            raise ApiError(400, "invalid_request", "incomplete request body")
+        except Exception as exc:
+            _discard_tmp()
+            raise ApiError(500, "io_error", f"failed to write file: {exc}")
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+        status_code = 200 if existed else 201
+        rel_path = target.relative_to(state.root_dir).as_posix()
+        return _ok(
+            {
+                "path": rel_path,
+                "size": written,
+                "sha256": hasher.hexdigest(),
+            },
+            status=status_code,
+        )
+
+
+async def _patch(request: web.Request) -> web.Response:
+    state = _state(request)
+    body = await _read_json_body(request, allow_empty=False)
+
+    raw_path = body.get("path")
+    if not isinstance(raw_path, str) or raw_path == "":
+        raise ApiError(
+            400, "invalid_request", "path must be a non-empty string"
+        )
+    diff_text = body.get("diff")
+    if not isinstance(diff_text, str) or diff_text == "":
+        raise ApiError(
+            400, "invalid_request", "diff must be a non-empty string"
+        )
+    expected_sha256 = body.get("expected_sha256")
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not _is_sha256_hex(
+            expected_sha256
+        ):
+            raise ApiError(
+                400,
+                "invalid_request",
+                "expected_sha256 must be a 64-char hex string",
+            )
+        expected_sha256 = expected_sha256.lower()
+
+    try:
+        target = resolve_transfer_path(
+            state.root_dir, raw_path, allow_empty=False, check_parent=True
+        )
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc))
+
+    if target == state.root_dir:
+        raise ApiError(400, "is_directory", "target path is a directory")
+
+    with state.path_locks.acquire(target):
+        try:
+            target = resolve_transfer_path(
+                state.root_dir, raw_path, allow_empty=False, check_parent=True
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+
+        if target == state.root_dir:
+            raise ApiError(400, "is_directory", "target path is a directory")
+
+        try:
+            st = target.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise ApiError(404, "not_found", "file not found")
+        except OSError as exc:
+            raise ApiError(500, "io_error", f"failed to stat target: {exc}")
+
+        if stat.S_ISDIR(st.st_mode):
+            raise ApiError(400, "is_directory", "target path is a directory")
+
+        if st.st_size > state.max_file_bytes:
+            raise ApiError(
+                413,
+                "too_large",
+                f"file size exceeds limit ({state.max_file_bytes} bytes)",
+            )
+
+        try:
+            with os.fdopen(
+                open_beneath(
+                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+                ),
+                "rb",
+            ) as fh:
+                raw = fh.read()
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+        except OSError as exc:
+            raise ApiError(500, "io_error", f"failed to read file: {exc}")
+
+        if expected_sha256 is not None:
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != expected_sha256:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    f"sha256 mismatch: expected {expected_sha256}, "
+                    f"actual {actual_sha}",
+                )
+
+        try:
+            file_text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ApiError(400, "invalid_file", "file is not valid UTF-8")
+
+        if "\r\n" in file_text:
+            raise ApiError(
+                400,
+                "invalid_file",
+                "file uses CRLF line endings; patch supports LF only",
+            )
+
+        try:
+            new_text, patch_stats = apply_unified_diff(file_text, diff_text)
+        except PatchError as exc:
+            status_code = 400 if exc.code == "invalid_diff" else 409
+            raise ApiError(status_code, exc.code, exc.message)
+
+        new_raw = new_text.encode("utf-8")
+        if len(new_raw) > state.max_file_bytes:
+            raise ApiError(
+                413,
+                "too_large",
+                f"patched size exceeds limit ({state.max_file_bytes} bytes)",
+            )
+
+        try:
+            parent_fd, base_name = open_parent_beneath(
+                state.root_dir, raw_path
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
+        except OSError as exc:
+            raise ApiError(
+                500, "io_error", f"failed to open parent directory: {exc}"
+            )
+
+        tmp_name = f".{base_name}.shrelay-tmp-{uuid.uuid4().hex}"
+        try:
+            if parent_fd >= 0:
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                    0o644,
+                    dir_fd=parent_fd,
+                )
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    fh.write(new_raw)
+                    fh.flush()
+                os.replace(
+                    tmp_name,
+                    base_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+            else:
+                tmp_path = target.parent / tmp_name
+                with open(tmp_path, "wb") as fh:
+                    fh.write(new_raw)
+                    fh.flush()
+                os.replace(tmp_path, target)
+        except OSError as exc:
+            try:
+                if parent_fd >= 0:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                else:
+                    os.unlink(target.parent / tmp_name)
+            except OSError:
+                pass
+            raise ApiError(500, "io_error", f"failed to write file: {exc}")
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+        rel_path = target.relative_to(state.root_dir).as_posix()
+        return _ok(
+            {
+                "path": rel_path,
+                "size": len(new_raw),
+                "sha256": hashlib.sha256(new_raw).hexdigest(),
+                "hunks_applied": patch_stats["hunks"],
+                "lines_added": patch_stats["lines_added"],
+                "lines_removed": patch_stats["lines_removed"],
+            }
+        )
+
+
+def create_app(
+    *,
+    manager: SessionManager,
+    allow_networks: list,
+    default_wait: float,
+    max_wait: float,
+    root_dir: Path,
+    max_file_bytes: int,
+    auth_token: str,
+    extra_cwd_dirs: list,
+    access_common_name: str,
+) -> web.Application:
+    app = web.Application(
+        middlewares=[error_middleware, auth_middleware],
+        client_max_size=max_file_bytes,
+    )
+    app["state"] = DaemonState(
+        manager=manager,
+        allow_networks=allow_networks,
+        default_wait=default_wait,
+        max_wait=max_wait,
+        root_dir=root_dir,
+        max_file_bytes=max_file_bytes,
+        auth_token=auth_token,
+        extra_cwd_dirs=extra_cwd_dirs,
+        access_common_name=access_common_name,
+    )
+    app.router.add_get("/healthz", _healthz)
+    app.router.add_get("/whoami", _whoami)
+    app.router.add_get("/sessions", _list_sessions)
+    app.router.add_get("/sessions/{session_id}", _get_session)
+    app.router.add_delete("/sessions/{session_id}", _delete_session)
+    app.router.add_post("/exec", _exec)
+    app.router.add_post("/patch", _patch)
+    app.router.add_post("/sessions/{session_id}/input", _input)
+    app.router.add_post("/sessions/{session_id}/signal", _signal)
+    app.router.add_post("/sessions/{session_id}/kill", _kill)
+    app.router.add_get("/file", _get_file)
+    app.router.add_get("/file/meta", _get_file_meta)
+    app.router.add_get("/dir", _get_dir)
+    app.router.add_put("/file", _put_file)
+    return app

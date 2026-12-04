@@ -1,0 +1,299 @@
+"""Config file handling and CLI argument resolution."""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import secrets
+import shlex
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+from .util import (
+    DEFAULT_EXTRA_ALLOWED_DIRS,
+    DEFAULT_MAX_FILE_BYTES,
+    DUMMY_ACCESS_COMMON_NAME,
+    is_loopback_host,
+    log_line,
+)
+
+
+def _load_config_file(config_path: Path) -> Optional[dict[str, Any]]:
+    """Return the parsed config dict, or None when the file does not exist.
+
+    Exits with code 1 when the file exists but is not a JSON object with a
+    string 'auth_token'. The token value itself is never logged.
+    """
+    if not config_path.exists():
+        return None
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: failed to read config '{config_path}': {exc}\n")
+        sys.exit(1)
+    if not isinstance(data, dict) or not isinstance(data.get("auth_token"), str):
+        sys.stderr.write(
+            f"error: config '{config_path}' must be a JSON object "
+            "with a string 'auth_token'\n"
+        )
+        sys.exit(1)
+    return data
+
+
+def _create_config_file(config_path: Path, cwd: str, shell: str) -> str:
+    """Create the config file (mode 600) with a generated token; return the token."""
+    token = secrets.token_urlsafe(32)
+    payload = {
+        "auth_token": token,
+        "cwd": cwd,
+        "shell": shell,
+        "extra_allowed_dirs": list(DEFAULT_EXTRA_ALLOWED_DIRS),
+        "access_common_name": DUMMY_ACCESS_COMMON_NAME,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, text.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        sys.stderr.write(f"error: failed to create config '{config_path}': {exc}\n")
+        sys.exit(1)
+    log_line(f"created config file {str(config_path)!r} with a generated auth_token")
+    return token
+
+
+class _Args(argparse.Namespace):
+    """argparse namespace with the attributes shrelay sets itself."""
+
+    config_path: str
+    extra_cwd_dirs: list[Path]
+    access_common_name: str
+
+
+def parse_and_validate_args(
+    argv: Optional[list[str]] = None,
+) -> tuple[
+    argparse.Namespace,
+    list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    list[str],
+    Path,
+]:
+    parser = argparse.ArgumentParser(
+        prog="shrelay.py",
+        description="HTTP JSON daemon for executing commands with session management.",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="Working directory and file transfer root (default: current process cwd)",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to the JSON config file (default: ~/.config/shrelay.json)",
+    )
+    parser.add_argument(
+        "--allow-cidr",
+        action="append",
+        default=[],
+        help="Allowed client CIDR (repeatable; required for non-loopback bind)",
+    )
+    parser.add_argument(
+        "--shell",
+        default=None,
+        help="Execution shell command prefix (default: config file value, else 'bash -c')",
+    )
+    parser.add_argument(
+        "--default-wait",
+        type=float,
+        default=5.0,
+        help="Default synchronous wait seconds for POST /exec (default: 5)",
+    )
+    parser.add_argument(
+        "--max-wait",
+        type=float,
+        default=60.0,
+        help="Maximum wait_sec for POST /exec (default: 60)",
+    )
+    parser.add_argument(
+        "--session-ttl",
+        type=float,
+        default=300.0,
+        help="Seconds to retain exited sessions (default: 300)",
+    )
+    parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=10485760,
+        help="Maximum buffered output bytes per session (default: 10485760)",
+    )
+    parser.add_argument(
+        "--max-total-bytes",
+        type=int,
+        default=209715200,
+        help="Maximum total buffered output bytes across sessions (default: 209715200)",
+    )
+    parser.add_argument(
+        "--max-sessions",
+        type=int,
+        default=32,
+        help="Maximum concurrent running sessions (default: 32)",
+    )
+    parser.add_argument(
+        "--term-grace",
+        type=float,
+        default=5.0,
+        help="Grace seconds between SIGTERM and SIGKILL (default: 5)",
+    )
+    parser.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=DEFAULT_MAX_FILE_BYTES,
+        help="Maximum file transfer size in bytes for GET/PUT /file (default: 104857600)",
+    )
+
+    args = parser.parse_args(argv, namespace=_Args())
+
+    config_path = (
+        Path(args.config).expanduser()
+        if args.config
+        else Path.home() / ".config" / "shrelay.json"
+    )
+    args.config_path = str(config_path)
+    args.extra_cwd_dirs = []
+    args.access_common_name = ""
+    config = _load_config_file(config_path)
+    if config is not None:
+        args.auth_token = config["auth_token"]
+        cfg_cwd = config.get("cwd")
+        cfg_shell = config.get("shell")
+        if cfg_cwd is not None and not isinstance(cfg_cwd, str):
+            sys.stderr.write(
+                f"error: config '{config_path}': 'cwd' must be a string\n"
+            )
+            sys.exit(1)
+        if cfg_shell is not None and not isinstance(cfg_shell, str):
+            sys.stderr.write(
+                f"error: config '{config_path}': 'shell' must be a string\n"
+            )
+            sys.exit(1)
+        if args.cwd is None and isinstance(cfg_cwd, str):
+            args.cwd = cfg_cwd
+        if args.shell is None and isinstance(cfg_shell, str):
+            args.shell = cfg_shell
+        cfg_extra = config.get("extra_allowed_dirs")
+        if cfg_extra is not None:
+            if not isinstance(cfg_extra, list) or not all(
+                isinstance(entry, str) for entry in cfg_extra
+            ):
+                sys.stderr.write(
+                    f"error: config '{config_path}': 'extra_allowed_dirs' "
+                    "must be a list of strings\n"
+                )
+                sys.exit(1)
+            for entry in cfg_extra:
+                try:
+                    extra_path = Path(entry).expanduser().resolve()
+                except (OSError, RuntimeError):
+                    extra_path = None
+                if extra_path is not None and extra_path.is_dir():
+                    args.extra_cwd_dirs.append(extra_path)
+                else:
+                    log_line(
+                        f"warning: ignoring extra_allowed_dirs entry {entry!r}: "
+                        "not an existing directory"
+                    )
+        cfg_cn = config.get("access_common_name")
+        if cfg_cn is not None and not isinstance(cfg_cn, str):
+            sys.stderr.write(
+                f"error: config '{config_path}': 'access_common_name' "
+                "must be a string\n"
+            )
+            sys.exit(1)
+        if isinstance(cfg_cn, str):
+            args.access_common_name = cfg_cn
+    if args.shell is None:
+        args.shell = "bash -c"
+
+    if not (1 <= args.port <= 65535):
+        sys.stderr.write(f"error: --port must be between 1 and 65535 (got {args.port})\n")
+        sys.exit(2)
+    if args.default_wait < 0 or args.max_wait < 0:
+        sys.stderr.write("error: --default-wait and --max-wait must be >= 0\n")
+        sys.exit(2)
+    if args.session_ttl < 0 or args.term_grace < 0:
+        sys.stderr.write("error: --session-ttl and --term-grace must be >= 0\n")
+        sys.exit(2)
+    if (
+        args.max_output_bytes <= 0
+        or args.max_total_bytes <= 0
+        or args.max_sessions <= 0
+        or args.max_file_bytes <= 0
+    ):
+        sys.stderr.write(
+            "error: --max-output-bytes, --max-total-bytes, --max-sessions, "
+            "and --max-file-bytes must be > 0\n"
+        )
+        sys.exit(2)
+
+    allow_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for cidr in args.allow_cidr:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError as exc:
+            sys.stderr.write(f"error: invalid --allow-cidr '{cidr}': {exc}\n")
+            sys.exit(2)
+        allow_networks.append(net)
+
+    if not is_loopback_host(args.host) and not allow_networks:
+        sys.stderr.write(
+            f"error: non-loopback bind '{args.host}' requires at least one --allow-cidr\n"
+        )
+        sys.exit(2)
+
+    try:
+        shell_argv = shlex.split(args.shell)
+    except ValueError as exc:
+        sys.stderr.write(f"error: invalid --shell '{args.shell}': {exc}\n")
+        sys.exit(2)
+    if not shell_argv:
+        sys.stderr.write("error: --shell must not be empty\n")
+        sys.exit(2)
+
+    target_cwd = args.cwd if args.cwd is not None else os.getcwd()
+    if not os.path.isdir(target_cwd):
+        sys.stderr.write(
+            f"error: --cwd '{target_cwd}' does not exist or is not a directory\n"
+        )
+        sys.exit(2)
+    try:
+        root_dir = Path(target_cwd).resolve()
+    except OSError as exc:
+        sys.stderr.write(f"error: failed to resolve --cwd '{target_cwd}': {exc}\n")
+        sys.exit(2)
+
+    if config is None:
+        args.auth_token = _create_config_file(
+            config_path, cwd=str(root_dir), shell=args.shell
+        )
+        args.access_common_name = DUMMY_ACCESS_COMMON_NAME
+        for entry in DEFAULT_EXTRA_ALLOWED_DIRS:
+            extra_path = Path(entry).expanduser().resolve()
+            if extra_path.is_dir():
+                args.extra_cwd_dirs.append(extra_path)
+
+    if args.access_common_name == DUMMY_ACCESS_COMMON_NAME:
+        log_line(
+            "warning: access_common_name is still the placeholder "
+            "YOUR_ACCESS_TOKEN_ID; set it to your Cloudflare Access "
+            "service token Client ID, or to an empty string to "
+            "disable the common_name check"
+        )
+    return args, allow_networks, shell_argv, root_dir
