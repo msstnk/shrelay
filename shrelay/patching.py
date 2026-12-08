@@ -43,13 +43,31 @@ def _join_text_lines(lines: list[str], ends_with_newline: bool) -> str:
     return text
 
 
-def apply_unified_diff(file_text: str, diff_text: str) -> tuple[str, dict[str, int]]:
+def _header_path(raw: str, prefix: str) -> str:
+    """Extract the file name from a --- / +++ header line body.
+
+    A trailing tab-separated timestamp is dropped, and the
+    conventional git prefix (`a/` or `b/`) is stripped.
+    """
+    name = raw.split("\t")[0].strip()
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+    return name
+
+
+def apply_unified_diff(
+    file_text: str, diff_text: str, expected_path: Optional[str] = None
+) -> tuple[str, dict[str, int]]:
     """Apply a single-file unified diff to file_text with exact context matching.
 
     No fuzz and no offset search: every context and removed line must match
     the file at the position stated by the hunk header, adjusted only by the
     line delta of earlier hunks. The "\\ No newline at end of file" marker is
     honoured and is only accepted where a hunk touches end of file.
+    When the diff carries --- / +++ header lines, the file names in
+    them (after stripping the conventional a/ and b/ prefixes) must
+    agree with each other and, when expected_path is given, with it;
+    a mismatch is invalid_diff.
     Raises PatchError on any problem. Returns (new_text, stats) where stats
     has hunks / lines_added / lines_removed counts.
     """
@@ -65,6 +83,8 @@ def apply_unified_diff(file_text: str, diff_text: str) -> tuple[str, dict[str, i
     saw_diff_git = False
     saw_minus_header = False
     saw_plus_header = False
+    old_header_path: Optional[str] = None
+    new_header_path: Optional[str] = None
     while i < n and not diff_lines[i].startswith("@@"):
         line = diff_lines[i]
         if line.startswith("diff --git "):
@@ -83,12 +103,19 @@ def apply_unified_diff(file_text: str, diff_text: str) -> tuple[str, dict[str, i
                     "invalid_diff",
                     "file creation via patch is not supported; use PUT /file",
                 )
+            old_header_path = _header_path(line[4:], "a/")
             saw_minus_header = True
         elif line.startswith("+++ "):
             if saw_plus_header:
                 raise PatchError(
                     "invalid_diff", "multiple file sections are not supported"
                 )
+            if _header_path(line[4:], "b/") == "/dev/null":
+                raise PatchError(
+                    "invalid_diff",
+                    "file deletion via patch is not supported",
+                )
+            new_header_path = _header_path(line[4:], "b/")
             saw_plus_header = True
         elif line.startswith("index "):
             pass
@@ -100,6 +127,25 @@ def apply_unified_diff(file_text: str, diff_text: str) -> tuple[str, dict[str, i
 
     if i >= n:
         raise PatchError("invalid_diff", "diff contains no hunks")
+
+    if (
+        old_header_path is not None
+        and new_header_path is not None
+        and old_header_path != new_header_path
+    ):
+        raise PatchError(
+            "invalid_diff",
+            f"diff header paths disagree: {old_header_path!r} vs "
+            f"{new_header_path!r}",
+        )
+    if expected_path is not None:
+        for header_path in (old_header_path, new_header_path):
+            if header_path is not None and header_path != expected_path:
+                raise PatchError(
+                    "invalid_diff",
+                    f"diff header path {header_path!r} does not match "
+                    f"path {expected_path!r}",
+                )
 
     # --- Parse hunks. ---
     hunks: list[dict[str, Any]] = []
