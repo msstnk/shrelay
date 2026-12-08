@@ -1030,9 +1030,11 @@ async def _patch(request: web.Request) -> web.Response:
                 "file uses CRLF line endings; patch supports LF only",
             )
 
+        rel_path = target.relative_to(state.root_dir).as_posix()
         try:
             new_text, patch_stats = await asyncio.to_thread(
-                apply_unified_diff, file_text, diff_text
+                apply_unified_diff, file_text, diff_text,
+                expected_path=rel_path,
             )
         except PatchError as exc:
             status_code = 400 if exc.code == "invalid_diff" else 409
