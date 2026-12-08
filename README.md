@@ -288,6 +288,12 @@ Operating shrelay with Muse has two practical consequences:
 
 For what the daemon can do, see the API section below.
 
+![Muse tidying merged branches through shrelay](docs/branch_cleanup_exchange.png)
+
+*An actual exchange: Muse inspects this repository through
+shrelay, offers to delete the leftover merged branches, and
+carries it out.*
+
 ## Security notes
 
 - This is a backdoor by design. Anyone who passes the authentication
