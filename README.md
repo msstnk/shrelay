@@ -292,7 +292,7 @@ For what the daemon can do, see the API section below.
 
 *An actual exchange: Muse inspects this repository through
 shrelay, offers to delete the leftover merged branches, and
-carries it out.*
+carries it out (cute mistakes and all).*
 
 ## Security notes
 
