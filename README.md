@@ -460,8 +460,18 @@ Reads a session's output. Query (use either form, not both):
 - `from=M&lines=N`: N lines starting at absolute line number M
   (1-based; dropped lines count in the numbering).
 
+The `from` form also accepts `follow=1&timeout=S`: the request
+then waits until line M exists, the session exits, or S seconds
+pass (default 25, maximum 55), whichever comes first, before
+answering. This turns polling for new output into a single
+long-poll request: read with `from` set to the previous
+response's `last_line + 1`, follow, repeat.
+
 Returns the session object plus `output`, `total_lines`,
-`first_line`, `dropped_lines`, `dropped_bytes`. 404 if unknown.
+`first_line`, `last_line`, `dropped_lines`, `dropped_bytes`.
+`last_line` is the absolute number of the last line included in
+`output`, or the current `total_lines` when no line is included.
+404 if unknown.
 A finished session is kept for five minutes after it exits and
 is then discarded; after that, this returns 404 as well.
 

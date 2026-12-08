@@ -51,6 +51,7 @@ class Session:
         self.stdin_lock = threading.Lock()
         self.stdin_closed = False
         self.done_event = threading.Event()
+        self.activity_event = threading.Event()
 
         self.status = "running"
         self.exit_code: Optional[int] = None
@@ -104,6 +105,7 @@ class Session:
                 self.dropped_lines += 1
                 self.dropped_bytes += old_bytes
 
+        self.activity_event.set()
         self._on_output_appended()
 
     def _read_stream(self, stream: Any) -> None:
@@ -194,6 +196,7 @@ class Session:
             term_signal = self.term_signal
 
         self.done_event.set()
+        self.activity_event.set()
         log_line(
             f"session_end id={self.session_id} exit_code={exit_code} "
             f"term_signal={term_signal} elapsed={elapsed:.3f}s"
@@ -273,20 +276,46 @@ class Session:
             if selected:
                 output_str = "\n".join(item[1] for item in selected) + "\n"
                 first_line = selected[0][0]
+                last_line = selected[-1][0]
             else:
                 output_str = ""
                 first_line = 0
+                last_line = total_lines
 
             base.update(
                 {
                     "output": output_str,
                     "total_lines": total_lines,
                     "first_line": first_line,
+                    "last_line": last_line,
                     "dropped_lines": dropped_lines,
                     "dropped_bytes": dropped_bytes,
                 }
             )
             return base
+
+    def wait_for_output(self, from_line: int, timeout: float) -> None:
+        """Block until a line numbered >= from_line exists, the session
+        exits, or timeout seconds elapse, whichever comes first.
+
+        Safe to call from any thread (the HTTP handler calls it via
+        asyncio.to_thread). activity_event is set on every appended
+        line and on exit; the clear-then-recheck order below prevents
+        lost wakeups.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self.lock:
+                if self.total_lines >= from_line or self.status != "running":
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.activity_event.clear()
+            with self.lock:
+                if self.total_lines >= from_line or self.status != "running":
+                    return
+            self.activity_event.wait(remaining)
 
     def write_stdin(self, data: str, eof: bool) -> None:
         """Write data to child stdin and optionally close it.
