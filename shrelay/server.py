@@ -299,6 +299,36 @@ async def _get_session(request: web.Request) -> web.Response:
     if has_lines and not has_from:
         raise ApiError(400, "invalid_query", "lines requires from")
 
+    follow_raw = _q(query, "follow")
+    follow = False
+    if follow_raw is not None:
+        if follow_raw in ("1", "true"):
+            follow = True
+        elif follow_raw in ("0", "false"):
+            follow = False
+        else:
+            raise ApiError(
+                400, "invalid_query", "follow must be 1, 0, true or false"
+            )
+    if follow and not has_from:
+        raise ApiError(400, "invalid_query", "follow requires from")
+
+    timeout_raw = _q(query, "timeout")
+    timeout_val = 25.0
+    if timeout_raw is not None:
+        if not follow:
+            raise ApiError(400, "invalid_query", "timeout requires follow")
+        try:
+            timeout_val = float(timeout_raw)
+        except ValueError:
+            raise ApiError(
+                400, "invalid_query", "timeout must be a number of seconds"
+            )
+        if timeout_val < 0 or timeout_val > 55:
+            raise ApiError(
+                400, "invalid_query", "timeout must be between 0 and 55"
+            )
+
     if from_raw is not None:
         try:
             from_val = int(from_raw)
@@ -317,6 +347,11 @@ async def _get_session(request: web.Request) -> web.Response:
                 )
             if lines_val < 0:
                 raise ApiError(400, "invalid_query", "lines must be >= 0")
+
+        if follow:
+            await asyncio.to_thread(
+                session.wait_for_output, from_val, timeout_val
+            )
 
         return _ok(
             session.get_output_payload(from_line=from_val, lines_count=lines_val)
