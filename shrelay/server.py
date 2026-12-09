@@ -31,6 +31,7 @@ from .gitops import GitError, get_diff, get_status, get_summary
 from .locks import PathLockManager
 from .patching import PatchError, _is_sha256_hex, apply_unified_diff
 from .paths import (
+    anchor_base,
     mkdirs_beneath,
     open_beneath,
     open_parent_beneath,
@@ -406,11 +407,26 @@ async def _delete_session(request: web.Request) -> web.Response:
 
 
 
+
+def _display_path(state: DaemonState, target: Path) -> str:
+    """Path for API responses: relative to the root directory when
+    the target is under it, otherwise the absolute path (a target
+    under an extra allowed directory)."""
+    if target == state.root_dir or target.is_relative_to(state.root_dir):
+        return target.relative_to(state.root_dir).as_posix()
+    return str(target)
+
+
 def _git_repo(request: web.Request) -> Path:
     state = _state(request)
     raw = _q(request.query, "path")
     try:
-        return resolve_transfer_path(state.root_dir, raw, allow_empty=True)
+        return resolve_transfer_path(
+            state.root_dir,
+            raw,
+            allow_empty=True,
+            extra_dirs=state.extra_cwd_dirs,
+        )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc)) from exc
 
@@ -427,7 +443,7 @@ async def _git_status(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(get_status, repo)
     except GitError as exc:
         raise _git_api_error(exc) from exc
-    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
+    return _ok({"path": _display_path(state, repo), **result})
 
 
 async def _git_summary(request: web.Request) -> web.Response:
@@ -437,7 +453,7 @@ async def _git_summary(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(get_summary, repo)
     except GitError as exc:
         raise _git_api_error(exc) from exc
-    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
+    return _ok({"path": _display_path(state, repo), **result})
 
 
 async def _git_diff(request: web.Request) -> web.Response:
@@ -475,7 +491,7 @@ async def _git_diff(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(get_diff, repo, base, staged, preview)
     except GitError as exc:
         raise _git_api_error(exc) from exc
-    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
+    return _ok({"path": _display_path(state, repo), **result})
 
 
 
@@ -682,7 +698,7 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
     try:
         fh = os.fdopen(
             open_beneath(
-                state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+                state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
             ),
             "rb",
         )
@@ -749,7 +765,7 @@ async def _get_file_meta(request: web.Request) -> web.Response:
     raw_path = _q(request.query, "path")
     try:
         fd = open_beneath(
-            state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+            state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
@@ -782,9 +798,9 @@ async def _get_file_meta(request: web.Request) -> web.Response:
 
     try:
         target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=False, check_parent=False
+            state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=False
         )
-        rel_path = target.relative_to(state.root_dir).as_posix()
+        rel_path = _display_path(state, target)
     except ValueError:
         rel_path = raw_path or ""
     return _ok(
@@ -830,6 +846,7 @@ async def _get_dir(request: web.Request) -> web.Response:
             raw_path,
             os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
             allow_empty=True,
+            extra_dirs=state.extra_cwd_dirs,
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
@@ -865,7 +882,7 @@ async def _put_file(request: web.Request) -> web.Response:
     raw_path = _q(query, "path")
     try:
         target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=False, check_parent=True
+            state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
@@ -916,7 +933,7 @@ async def _put_file(request: web.Request) -> web.Response:
     with state.path_locks.acquire(target):
         try:
             target = resolve_transfer_path(
-                state.root_dir, raw_path, allow_empty=False, check_parent=True
+                state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
             )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
@@ -956,6 +973,7 @@ async def _put_file(request: web.Request) -> web.Response:
                         state.root_dir,
                         raw_path,
                         os.O_RDONLY | os.O_CLOEXEC,
+                        extra_dirs=state.extra_cwd_dirs,
                     ),
                     "rb",
                 ) as fh:
@@ -990,10 +1008,15 @@ async def _put_file(request: web.Request) -> web.Response:
                 409, "conflict", "file already exists and overwrite is false"
             )
 
-        parent_rel = target.parent.relative_to(state.root_dir).as_posix()
+        parent_base = anchor_base(
+            state.root_dir, state.extra_cwd_dirs, target
+        )
+        if parent_base is None:
+            raise ApiError(400, "invalid_path", "path escapes root directory")
+        parent_rel = target.parent.relative_to(parent_base).as_posix()
         try:
             mkdirs_beneath(
-                state.root_dir, None if parent_rel == "." else parent_rel
+                parent_base, None if parent_rel == "." else parent_rel
             )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
@@ -1008,7 +1031,7 @@ async def _put_file(request: web.Request) -> web.Response:
 
         try:
             parent_fd, base_name = open_parent_beneath(
-                state.root_dir, raw_path
+                state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs
             )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
@@ -1074,7 +1097,7 @@ async def _put_file(request: web.Request) -> web.Response:
                 os.close(parent_fd)
 
         status_code = 200 if existed else 201
-        rel_path = target.relative_to(state.root_dir).as_posix()
+        rel_path = _display_path(state, target)
         return _ok(
             {
                 "path": rel_path,
@@ -1113,7 +1136,7 @@ async def _patch(request: web.Request) -> web.Response:
 
     try:
         target = resolve_transfer_path(
-            state.root_dir, raw_path, allow_empty=False, check_parent=True
+            state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
@@ -1124,7 +1147,7 @@ async def _patch(request: web.Request) -> web.Response:
     with state.path_locks.acquire(target):
         try:
             target = resolve_transfer_path(
-                state.root_dir, raw_path, allow_empty=False, check_parent=True
+                state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
             )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
@@ -1135,7 +1158,7 @@ async def _patch(request: web.Request) -> web.Response:
         try:
             fh = os.fdopen(
                 open_beneath(
-                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC
+                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
                 ),
                 "rb",
             )
@@ -1189,11 +1212,17 @@ async def _patch(request: web.Request) -> web.Response:
                 "file uses CRLF line endings; patch supports LF only",
             )
 
-        rel_path = target.relative_to(state.root_dir).as_posix()
+        rel_path = _display_path(state, target)
+        anchor = anchor_base(state.root_dir, state.extra_cwd_dirs, target)
+        expected_path = (
+            target.relative_to(anchor).as_posix()
+            if anchor is not None
+            else rel_path
+        )
         try:
             new_text, patch_stats = await asyncio.to_thread(
                 apply_unified_diff, file_text, diff_text,
-                expected_path=rel_path,
+                expected_path=expected_path,
             )
         except PatchError as exc:
             status_code = 400 if exc.code == "invalid_diff" else 409
@@ -1209,7 +1238,7 @@ async def _patch(request: web.Request) -> web.Response:
 
         try:
             parent_fd, base_name = open_parent_beneath(
-                state.root_dir, raw_path
+                state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs
             )
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
@@ -1259,7 +1288,7 @@ async def _patch(request: web.Request) -> web.Response:
             if parent_fd >= 0:
                 os.close(parent_fd)
 
-        rel_path = target.relative_to(state.root_dir).as_posix()
+        rel_path = _display_path(state, target)
         return _ok(
             {
                 "path": rel_path,

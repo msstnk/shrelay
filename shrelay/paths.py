@@ -13,8 +13,19 @@ import ctypes
 import errno
 import os
 import platform
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
+
+
+def anchor_base(
+    root: Path, extra_dirs: Sequence[Path], resolved: Path
+) -> Optional[Path]:
+    """Return the allowed directory containing resolved, or None."""
+    for base in (root, *extra_dirs):
+        if resolved == base or resolved.is_relative_to(base):
+            return base
+    return None
 
 
 def resolve_transfer_path(
@@ -22,10 +33,16 @@ def resolve_transfer_path(
     raw_path: Optional[str],
     allow_empty: bool = False,
     check_parent: bool = False,
+    extra_dirs: Sequence[Path] = (),
 ) -> Path:
-    """Resolve and validate a relative path under root.
+    """Resolve and validate a path under root or an extra directory.
 
-    Raises ValueError if the path is invalid or escapes root.
+    Relative paths resolve under root. Absolute paths are accepted
+    only when extra_dirs is non-empty and the resolved path lies
+    under root or one of the extra directories.
+
+    Raises ValueError if the path is invalid or escapes every
+    allowed directory.
     """
     if raw_path is None:
         if allow_empty:
@@ -41,7 +58,25 @@ def resolve_transfer_path(
         raise ValueError("path must not be empty")
 
     if raw_path.startswith("/") or Path(raw_path).is_absolute():
-        raise ValueError("path must be relative")
+        if not extra_dirs:
+            raise ValueError("path must be relative")
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError as exc:
+            raise ValueError(f"failed to resolve path: {exc}") from exc
+        base = anchor_base(root, extra_dirs, resolved)
+        if base is None:
+            raise ValueError("path escapes root directory")
+        if check_parent:
+            try:
+                resolved_parent = resolved.parent.resolve()
+            except OSError as exc:
+                raise ValueError(
+                    f"failed to resolve parent path: {exc}"
+                ) from exc
+            if not resolved_parent.is_relative_to(base):
+                raise ValueError("parent path escapes root directory")
+        return resolved
 
     candidate = Path(root, raw_path)
     try:
@@ -169,8 +204,9 @@ def open_beneath(
     flags: int,
     mode: int = 0o666,
     allow_empty: bool = False,
+    extra_dirs: Sequence[Path] = (),
 ) -> int:
-    """Open raw_path (relative to root) confined to root; return an fd.
+    """Open raw_path confined to root or an extra directory; return an fd.
 
     With openat2 available the kernel resolves the path beneath root
     atomically with the open; an escaping component raises ValueError
@@ -179,12 +215,18 @@ def open_beneath(
     unchanged.
     """
     resolved = resolve_transfer_path(
-        root, raw_path, allow_empty=allow_empty, check_parent=False
+        root,
+        raw_path,
+        allow_empty=allow_empty,
+        check_parent=False,
+        extra_dirs=extra_dirs,
     )
     if not openat2_available():
         return os.open(resolved, flags, mode)
-    rel = resolved.relative_to(root).as_posix()
-    root_fd = _open_root_fd(root)
+    base = anchor_base(root, extra_dirs, resolved)
+    assert base is not None  # resolve_transfer_path already checked
+    rel = resolved.relative_to(base).as_posix()
+    root_fd = _open_root_fd(base)
     try:
         if rel == ".":
             return os.dup(root_fd)
@@ -198,21 +240,29 @@ def open_beneath(
 
 
 def open_parent_beneath(
-    root: Path, raw_path: Optional[str]
+    root: Path,
+    raw_path: Optional[str],
+    extra_dirs: Sequence[Path] = (),
 ) -> tuple[int, str]:
-    """Open the parent directory of raw_path beneath root.
+    """Open the parent directory of raw_path beneath its anchor.
 
     Returns (parent_fd, basename). parent_fd is -1 when openat2 is
     unavailable; callers then fall back to path-based operations on
     the resolved target path.
     """
     resolved = resolve_transfer_path(
-        root, raw_path, allow_empty=False, check_parent=True
+        root,
+        raw_path,
+        allow_empty=False,
+        check_parent=True,
+        extra_dirs=extra_dirs,
     )
     if not openat2_available():
         return -1, resolved.name
-    parent_rel = resolved.parent.relative_to(root).as_posix()
-    root_fd = _open_root_fd(root)
+    base = anchor_base(root, extra_dirs, resolved)
+    assert base is not None  # resolve_transfer_path already checked
+    parent_rel = resolved.parent.relative_to(base).as_posix()
+    root_fd = _open_root_fd(base)
     try:
         if parent_rel == ".":
             return os.dup(root_fd), resolved.name

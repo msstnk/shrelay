@@ -77,8 +77,9 @@ typing.*
   output line matches, so an agent can wait for a ready line or a
   step marker without polling.
 - **Confined file access**: the file API (upload, download, patch,
-  listing) works only inside one directory tree you choose, which
-  keeps an agent's file edits from landing in the wrong place.
+  listing) works only inside the directory trees you choose (the
+  root directory plus any `extra_allowed_dirs`), which keeps an
+  agent's file edits from landing in the wrong place.
   Commands are not confined this way: they run with your account's
   normal permissions.
 - **Patch and line-limited reads**: edit a file by sending a
@@ -325,7 +326,7 @@ values):
 | `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
 | `max_file_bytes` | `104857600` | File size limit for `GET /file` and `PUT /file` (bytes) |
-| `extra_allowed_dirs` | `["/tmp"]` | Extra directories allowed as an exec `cwd` besides the root directory |
+| `extra_allowed_dirs` | `["/tmp"]` | Extra directories besides the root: allowed as an exec `cwd`, and file and git paths may address them by absolute path |
 | `access_common_name` | `YOUR_ACCESS_TOKEN_ID` in the generated file | Access service token Client ID matched against the JWT `common_name` claim; empty disables the check |
 | `access_team_domain` | `""` | Cloudflare One team domain; together with `access_aud`, enables JWT signature verification |
 | `access_aud` | `""` | Access application AUD tag; together with `access_team_domain`, enables JWT signature verification |
@@ -338,12 +339,14 @@ values):
   `Authorization: Bearer <auth_token>`; treat it like a password,
   because anyone who has it can call the daemon, subject only to
   the Cloudflare Access layers in front of it
-- `cwd` - the root directory: the file API is confined to it, and it is
-  the default working directory for commands
+- `cwd` - the root directory: the file API is confined to it and to
+  `extra_allowed_dirs`, and it is the default working directory for
+  commands
 - `shell` - the command shell (default `bash -c`)
-- `extra_allowed_dirs` - extra directories allowed as an exec `cwd`
-  in addition to the root directory (default `["/tmp"]`; delete the
-  entry to revoke it)
+- `extra_allowed_dirs` - extra directories in addition to the root
+  directory: allowed as an exec `cwd`, and the file API and the git
+  endpoints accept absolute paths under them (default `["/tmp"]`;
+  delete the entry to revoke it)
 - `access_common_name` - when set to a Cloudflare Access service
   token's Client ID, the daemon also verifies the `common_name` claim
   of the Access JWT on every request. The generated config contains
@@ -632,7 +635,9 @@ after it exits; deleting it after that returns 404.
 
 Downloads a file. Query:
 
-- `path` (string, required): relative to the root directory.
+- `path` (string, required): relative to the root directory, or
+  an absolute path under the root directory or an
+  `extra_allowed_dirs` entry.
 - `offset` (integer, optional): byte offset to start from.
 - `limit` (integer, optional): maximum number of bytes to return.
 
@@ -645,7 +650,9 @@ Uploads a file; the request body is the raw file content
 (`Content-Length` required, chunked transfer is rejected, up to
 100 MiB by default; `--max-file-bytes`). Query:
 
-- `path` (string, required): relative to the root directory.
+- `path` (string, required): relative to the root directory, or
+  an absolute path under the root directory or an
+  `extra_allowed_dirs` entry.
 - `overwrite` (string, optional, default `true`): with `false`,
   an existing file is not overwritten and the write fails with
   409.
@@ -702,7 +709,9 @@ directory. Returns entries with `name`, `is_dir`, `size`,
 ### `GET /git/summary?path=<path>`
 
 A one-request overview of the repository at `path`, digested for a
-first look: `branch`, `upstream`, `ahead` / `behind`, the `head`
+first look. `path` follows the file endpoints' rule: relative to
+the root directory (default `.`), or an absolute path under the
+root directory or an `extra_allowed_dirs` entry. `branch`, `upstream`, `ahead` / `behind`, the `head`
 commit (hash, subject, author, timestamp), a `dirty` flag, change
 `counts` (`staged`, `unstaged`, `untracked`, `conflicted`), the
 first 20 `changed_files`, `remotes` (userinfo is stripped from
