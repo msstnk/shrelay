@@ -14,6 +14,10 @@ from jwt import PyJWKClient
 _HOSTNAME_CACHE: dict[str, Optional[str]] = {}
 _HOSTNAME_PENDING: set[str] = set()
 _HOSTNAME_LOCK = threading.Lock()
+# Upper bound on cached reverse-DNS results. The oldest entries
+# are evicted first, so a long-running daemon does not accumulate
+# cache entries without bound.
+_HOSTNAME_CACHE_LIMIT = 1024
 
 
 def reverse_hostname(ip: Optional[str]) -> Optional[str]:
@@ -35,6 +39,9 @@ def reverse_hostname(ip: Optional[str]) -> Optional[str]:
         except (OSError, UnicodeError):
             name = None
         with _HOSTNAME_LOCK:
+            if ip not in _HOSTNAME_CACHE:
+                while len(_HOSTNAME_CACHE) >= _HOSTNAME_CACHE_LIMIT:
+                    del _HOSTNAME_CACHE[next(iter(_HOSTNAME_CACHE))]
             _HOSTNAME_CACHE[ip] = name
             _HOSTNAME_PENDING.discard(ip)
 

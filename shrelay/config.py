@@ -108,6 +108,11 @@ def _load_config_file(config_path: Path) -> Optional[dict[str, Any]]:
             "with a string 'auth_token'\n"
         )
         sys.exit(1)
+    if not data["auth_token"]:
+        sys.stderr.write(
+            f"error: config '{config_path}': 'auth_token' must not be empty\n"
+        )
+        sys.exit(1)
     return data
 
 
@@ -272,6 +277,16 @@ def parse_and_validate_args(
     args.access_aud = ""
     config = _load_config_file(config_path)
     if config is not None:
+        try:
+            config_mode = config_path.stat().st_mode & 0o777
+        except OSError:
+            config_mode = 0
+        if config_mode & 0o077:
+            log_line(
+                f"warning: config file {str(config_path)!r} has mode "
+                f"{config_mode:03o} and is accessible by group or other "
+                "users; it contains the auth_token and should be mode 600"
+            )
         args.auth_token = config["auth_token"]
         cfg_cwd = config.get("cwd")
         cfg_shell = config.get("shell")
@@ -429,7 +444,7 @@ def parse_and_validate_args(
     allow_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for cidr in args.allow_cidr:
         try:
-            net = ipaddress.ip_network(cidr, strict=False)
+            net = ipaddress.ip_network(cidr, strict=True)
         except ValueError as exc:
             sys.stderr.write(f"error: invalid --allow-cidr '{cidr}': {exc}\n")
             sys.exit(2)
