@@ -28,8 +28,15 @@ from .util import (
 # After the main process exits, reader threads get this long to drain
 # the pipes before EOF is forced on them (see _wait_for_exit).
 _READER_DRAIN_GRACE_SEC = 1.0
-# Poll interval for the reader threads' select loop.
+# Poll interval for the reader threads' poll loop.
 _READ_POLL_SEC = 0.1
+
+# find_match / wait_for_match search at most this many leading
+# characters of each buffered line. A buffered line can be as large
+# as the per-session output cap, and an unbounded search lets a
+# pathological pattern run for an unbounded time on such a line; a
+# pattern whose only match lies beyond this prefix does not match.
+_MATCH_SEARCH_CHARS = 64 * 1024
 
 
 class Session:
@@ -102,6 +109,7 @@ class Session:
         kept_str, kept_bytes, cut_bytes = truncate_line_tail_utf8(
             line, self.max_output_bytes
         )
+        delta = kept_bytes
         with self.lock:
             self.total_lines += 1
             seq = self.total_lines
@@ -114,9 +122,10 @@ class Session:
                 self.buffered_bytes -= old_bytes
                 self.dropped_lines += 1
                 self.dropped_bytes += old_bytes
+                delta -= old_bytes
 
         self.activity_event.set()
-        self._on_output_appended()
+        self._on_output_appended(delta)
 
     def _read_stream(self, stream: Any) -> None:
         if stream is None:
@@ -124,13 +133,22 @@ class Session:
         fd = stream.fileno()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
+        # Byte length of pending, maintained incrementally: encoding
+        # the whole pending string after every chunk would make a
+        # long newline-free stream cost quadratic time. The counter
+        # is recomputed from scratch only when a truncation happens.
+        pending_bytes = 0
+        # select.poll has no per-descriptor count limit, unlike
+        # select.select, which raises for fd >= FD_SETSIZE.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
         try:
             while not self._force_eof.is_set():
                 try:
-                    ready, _, _ = select.select([fd], [], [], _READ_POLL_SEC)
+                    events = poller.poll(int(_READ_POLL_SEC * 1000))
                 except (OSError, ValueError):
                     break
-                if not ready:
+                if not events:
                     continue
                 try:
                     chunk = os.read(fd, READ_CHUNK_SIZE)
@@ -142,13 +160,19 @@ class Session:
                 if not text:
                     continue
                 combined = pending + text
+                combined_bytes = pending_bytes + len(text.encode("utf-8"))
                 parts = combined.split("\n")
                 pending = parts.pop()
+                # Each completed line was followed by its "\n" in
+                # combined, so what remains is exactly pending.
+                pending_bytes = combined_bytes - sum(
+                    len(line.encode("utf-8")) + 1 for line in parts
+                )
                 for line in parts:
                     self._append_line(line)
 
                 # Guard against unbounded memory if a stream emits huge data without newlines.
-                if len(pending.encode("utf-8")) > self.max_output_bytes * 2:
+                if pending_bytes > self.max_output_bytes * 2:
                     kept, _, cut = truncate_line_tail_utf8(
                         pending, self.max_output_bytes
                     )
@@ -156,6 +180,7 @@ class Session:
                         with self.lock:
                             self.dropped_bytes += cut
                     pending = kept
+                    pending_bytes = len(pending.encode("utf-8"))
 
                 # Throttle flooding producers: while the buffer is full,
                 # pause reading so the pipe fills and the child blocks on
@@ -351,10 +376,13 @@ class Session:
     ) -> Optional[int]:
         """Return the seq of the first retained line >= from_line that
         matches pattern, or None. Only lines still in the buffer are
-        searched; dropped lines are gone."""
+        searched; dropped lines are gone. Only the first
+        _MATCH_SEARCH_CHARS characters of each line are searched."""
         with self.lock:
             for seq, text, _nbytes in self.lines:
-                if seq >= from_line and pattern.search(text):
+                if seq >= from_line and pattern.search(
+                    text[:_MATCH_SEARCH_CHARS]
+                ):
                     return seq
             return None
 
@@ -383,7 +411,7 @@ class Session:
                 ]
                 running = self.status == "running"
             for seq, text in snapshot:
-                if pattern.search(text):
+                if pattern.search(text[:_MATCH_SEARCH_CHARS]):
                     return seq
                 cursor = seq + 1
             if not running:
@@ -412,7 +440,17 @@ class Session:
             if self.stdin_closed or self.proc.stdin is None:
                 raise BrokenPipeError("stdin is closed")
             if data:
-                self.proc.stdin.write(data.encode("utf-8"))
+                # proc.stdin is an unbuffered FileIO (bufsize=0), so
+                # one write() may accept only part of the data; loop
+                # until all of it has been written.
+                view = memoryview(data.encode("utf-8"))
+                while view:
+                    written = self.proc.stdin.write(view)
+                    if not written:
+                        raise BrokenPipeError(
+                            "stdin write made no progress"
+                        )
+                    view = view[written:]
                 self.proc.stdin.flush()
             if eof:
                 self.proc.stdin.close()
@@ -450,6 +488,11 @@ class SessionManager:
 
         self._lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
+        # Running estimate of the total buffered bytes across all
+        # sessions, kept so the full enforcement scan does not have
+        # to run on every appended line (see _note_output_appended).
+        self._estimate_lock = threading.Lock()
+        self._total_bytes_estimate = 0
         self._stop_event = threading.Event()
         self._cleanup_thread = threading.Thread(
             target=self._cleanup_loop,
@@ -505,8 +548,8 @@ class SessionManager:
                 started_at=started_at,
                 started_mono=started_mono,
                 max_output_bytes=self.max_output_bytes,
-                on_output_appended=self.enforce_total_bytes_limit,
-                on_exited=self.enforce_total_bytes_limit,
+                on_output_appended=self._note_output_appended,
+                on_exited=self._on_session_exited,
             )
             self._sessions[session_id] = session
 
@@ -541,7 +584,9 @@ class SessionManager:
             with session.lock:
                 if session.status != "exited":
                     return "running"
+                buffered = session.buffered_bytes
             del self._sessions[session_id]
+            self._note_session_removed(buffered)
             return "deleted"
 
     def kill_session(self, session: Session) -> dict[str, Any]:
@@ -562,6 +607,32 @@ class SessionManager:
         ).start()
         return session.to_dict()
 
+    def _note_output_appended(self, delta: int) -> None:
+        """Update the buffered-bytes estimate after an appended line.
+
+        The full enforcement scan takes the manager lock and every
+        session lock, so it runs only when this lightweight estimate
+        says the total cap may be exceeded; the scan resyncs the
+        estimate to the measured total.
+        """
+        with self._estimate_lock:
+            self._total_bytes_estimate += delta
+            over_cap = self._total_bytes_estimate > self.max_total_bytes
+        if over_cap:
+            self.enforce_total_bytes_limit()
+
+    def _on_session_exited(self) -> None:
+        """Enforce the total cap when a session exit may have made
+        eviction possible and the estimate says the cap is exceeded."""
+        with self._estimate_lock:
+            over_cap = self._total_bytes_estimate > self.max_total_bytes
+        if over_cap:
+            self.enforce_total_bytes_limit()
+
+    def _note_session_removed(self, buffered_bytes: int) -> None:
+        with self._estimate_lock:
+            self._total_bytes_estimate -= buffered_bytes
+
     def enforce_total_bytes_limit(self) -> None:
         """Evict oldest exited sessions if total buffered bytes exceed limit."""
         with self._lock:
@@ -574,6 +645,9 @@ class SessionManager:
                     if sess.status == "exited" and sess.ended_mono is not None:
                         exited.append((sess.ended_mono, sid, b))
 
+            with self._estimate_lock:
+                self._total_bytes_estimate = total_bytes
+
             if total_bytes <= self.max_total_bytes or not exited:
                 return
 
@@ -585,10 +659,13 @@ class SessionManager:
                     del self._sessions[sid]
                     total_bytes -= b
 
+            with self._estimate_lock:
+                self._total_bytes_estimate = total_bytes
+
     def cleanup_expired(self) -> None:
         now = time.monotonic()
         with self._lock:
-            to_delete: list[str] = []
+            to_delete: list[tuple[str, int]] = []
             for sid, sess in self._sessions.items():
                 with sess.lock:
                     if (
@@ -596,9 +673,10 @@ class SessionManager:
                         and sess.ended_mono is not None
                         and (now - sess.ended_mono) >= self.session_ttl
                     ):
-                        to_delete.append(sid)
-            for sid in to_delete:
+                        to_delete.append((sid, sess.buffered_bytes))
+            for sid, buffered in to_delete:
                 del self._sessions[sid]
+                self._note_session_removed(buffered)
         self.enforce_total_bytes_limit()
 
     def _cleanup_loop(self) -> None:
