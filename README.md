@@ -276,7 +276,10 @@ be changed with `--config`). On the first start the file does not
 exist yet: the daemon writes it with a randomly generated
 `auth_token` and every other key set to its effective value, then
 exits, so the file can be edited before the daemon serves anything.
-Every later start finds the file in place and starts serving.
+Every later start finds the file in place and starts serving. If
+the file's permissions later grant group or other access, startup
+logs a warning (it still starts). An empty `auth_token` is
+rejected at startup.
 
 Almost every command line option can also be set in the config
 file; the table below lists every field. Every request must carry
@@ -449,10 +452,11 @@ Errors are JSON:
 are limited to 1 MiB; the body is read incrementally and rejected
 with `413` as soon as it exceeds the limit, so the limit also
 bounds how much a single JSON request can make the daemon buffer.
-File paths are relative to the daemon's root directory, or
-absolute paths under the root directory or an `extra_allowed_dirs`
-entry; paths that escape the allowed directories are rejected
-with `400` (`invalid_path`).
+File paths are relative to the daemon's root directory, or,
+while `extra_allowed_dirs` is non-empty, absolute paths under
+the root directory or an `extra_allowed_dirs` entry; paths that
+escape the allowed directories are rejected with `400`
+(`invalid_path`).
 
 Error codes used across the API:
 
@@ -554,8 +558,9 @@ Body (JSON):
   the command exits; the response then carries
   `expect_matched: true` and `matched_line` (the matching line's
   number). The command keeps running either way. Matching is per
-  line, over the lines still in the buffer. An invalid regex is
-  400 (`invalid_expect`).
+  line, over the lines still in the buffer; only the first 64 KiB
+  of each line is searched. An invalid regex, or one longer than
+  512 characters, is 400 (`invalid_expect`).
 
 Returns the session object plus `output` (last 80 lines),
 `total_lines`, `first_line`, `dropped_lines`, `dropped_bytes`.
@@ -597,7 +602,10 @@ Returns the session object plus `output`, `total_lines`,
 `output`, or the current `total_lines` when no line is included.
 404 if unknown.
 A finished session is kept for five minutes after it exits and
-is then discarded; after that, this returns 404 as well.
+is then discarded; after that, this returns 404 as well. Under
+total-output-cap pressure a finished session may be discarded
+earlier; the total cap evicts finished sessions only, so the
+combined buffered output of running sessions can exceed it.
 
 ### `GET /sessions`
 
@@ -647,7 +655,8 @@ Downloads a file. Query:
 - `limit` (integer, optional): maximum number of bytes to return.
 
 Returns the raw bytes, with a `Content-Range` header when a range
-is given. 416 if `offset` is past the end of the file.
+is given. 416 if `offset` is at or past the end of the file
+(for an empty file, any `offset` above 0).
 
 ### `PUT /file?path=<path>`
 
@@ -713,6 +722,15 @@ size of its contents.
 Lists a directory. `path` is optional and defaults to the root
 directory. Returns entries with `name`, `is_dir`, `size`,
 `mtime`.
+
+The git endpoints run git with repository-config execution
+disabled: `core.fsmonitor` and commit-signature verification are
+forced off, optional locks are not taken (the endpoints do not
+write the repository index), and the configuration listing does
+not follow `include` directives. They refuse a repository whose
+git directory lies outside the addressed tree, which includes a
+submodule or a linked work tree addressed directly, whose git
+directory lives in the main repository.
 
 ### `GET /git/summary?path=<path>`
 
