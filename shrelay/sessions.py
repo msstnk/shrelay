@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import re
+import select
 import signal
 import os
 import subprocess
@@ -22,6 +23,13 @@ from .util import (
     log_line,
     truncate_line_tail_utf8,
 )
+
+
+# After the main process exits, reader threads get this long to drain
+# the pipes before EOF is forced on them (see _wait_for_exit).
+_READER_DRAIN_GRACE_SEC = 1.0
+# Poll interval for the reader threads' select loop.
+_READ_POLL_SEC = 0.1
 
 
 class Session:
@@ -53,6 +61,7 @@ class Session:
         self.stdin_closed = False
         self.done_event = threading.Event()
         self.activity_event = threading.Event()
+        self._force_eof = threading.Event()
 
         self.status = "running"
         self.exit_code: Optional[int] = None
@@ -116,7 +125,13 @@ class Session:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
         try:
-            while True:
+            while not self._force_eof.is_set():
+                try:
+                    ready, _, _ = select.select([fd], [], [], _READ_POLL_SEC)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
                 try:
                     chunk = os.read(fd, READ_CHUNK_SIZE)
                 except OSError:
@@ -170,10 +185,22 @@ class Session:
                 pass
 
     def _wait_for_exit(self) -> None:
-        self._stdout_thread.join()
-        self._stderr_thread.join()
         returncode = self.proc.wait()
         ended_mono = time.monotonic()
+
+        # The main process has exited, so the session is over. The
+        # reader threads normally finish at pipe EOF right away; give
+        # them a short grace to drain what is left. A descendant that
+        # inherited the pipes can hold them open indefinitely, so
+        # after the grace EOF is forced on the readers and anything
+        # the descendant writes after that is dropped, rather than
+        # keeping the session "running" until the descendant exits.
+        for thread in (self._stdout_thread, self._stderr_thread):
+            thread.join(timeout=_READER_DRAIN_GRACE_SEC)
+        if self._stdout_thread.is_alive() or self._stderr_thread.is_alive():
+            self._force_eof.set()
+            for thread in (self._stdout_thread, self._stderr_thread):
+                thread.join(timeout=_READER_DRAIN_GRACE_SEC)
 
         with self.stdin_lock:
             if not self.stdin_closed and self.proc.stdin is not None:
@@ -443,9 +470,11 @@ class SessionManager:
         env: Optional[dict[str, str]],
     ) -> Session:
         with self._lock:
-            running_count = sum(
-                1 for s in self._sessions.values() if s.status == "running"
-            )
+            running_count = 0
+            for sess in self._sessions.values():
+                with sess.lock:
+                    if sess.status == "running":
+                        running_count += 1
             if running_count >= self.max_sessions:
                 raise OverflowError("max_sessions limit reached")
 

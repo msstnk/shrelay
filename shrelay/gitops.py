@@ -11,10 +11,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
 GIT_TIMEOUT_SEC = 10.0
+GIT_OUTPUT_CAP_BYTES = 32 * 1024 * 1024
+_STDERR_KEEP_BYTES = 65536
 SUMMARY_LOG_COUNT = 5
 SUMMARY_FILES_CAP = 20
 DIFF_FILES_CAP = 50
@@ -38,25 +41,84 @@ class GitError(Exception):
 
 
 def _run_git(repo: Path, args: list[str]) -> bytes:
+    """Run git and return stdout, with a timeout and an output cap.
+
+    stdout is read incrementally and the process is killed once the
+    captured output passes GIT_OUTPUT_CAP_BYTES, so a pathological
+    repository cannot make the daemon buffer unbounded output.
+    stderr is drained concurrently (keeping only the first bytes,
+    which are all the error path needs) so the child never blocks
+    on a full stderr pipe.
+    """
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["git", "-C", str(repo), *args],
-            capture_output=True,
-            timeout=GIT_TIMEOUT_SEC,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=env,
         )
-    except subprocess.TimeoutExpired:
-        raise GitError("git_failed", "git command timed out") from None
     except OSError as exc:
         raise GitError("git_failed", f"failed to run git: {exc}") from exc
+
+    stderr_buf = bytearray()
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            while True:
+                chunk = proc.stderr.read(65536)
+                if not chunk:
+                    break
+                if len(stderr_buf) < _STDERR_KEEP_BYTES:
+                    stderr_buf.extend(chunk[: _STDERR_KEEP_BYTES - len(stderr_buf)])
+        except OSError:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    state = {"timed_out": False, "exceeded": False}
+
+    def _timeout_kill() -> None:
+        state["timed_out"] = True
+        proc.kill()
+
+    timer = threading.Timer(GIT_TIMEOUT_SEC, _timeout_kill)
+    timer.start()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > GIT_OUTPUT_CAP_BYTES:
+                state["exceeded"] = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+        proc.wait()
+    finally:
+        timer.cancel()
+    stderr_thread.join(timeout=2.0)
+
+    if state["exceeded"]:
+        raise GitError(
+            "git_failed",
+            f"git {args[0]} output exceeded {GIT_OUTPUT_CAP_BYTES} bytes",
+        )
+    if state["timed_out"]:
+        raise GitError("git_failed", "git command timed out")
     if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        stderr = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
         first = stderr.split("\n")[0] if stderr else "unknown error"
         raise GitError("git_failed", f"git {args[0]} failed: {first}")
-    return proc.stdout
+    return b"".join(chunks)
 
 
 def ensure_repo(repo: Path) -> None:
@@ -307,9 +369,12 @@ def parse_patch_previews(
 
 def get_status(repo: Path) -> dict[str, Any]:
     ensure_repo(repo)
-    return parse_status_v2(
-        _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
-    )
+    try:
+        return parse_status_v2(
+            _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
+        )
+    except ValueError as exc:
+        raise GitError("git_failed", f"unexpected git status output: {exc}") from exc
 
 
 def _try_log(repo: Path, limit: int) -> list[dict[str, Any]]:
@@ -330,9 +395,12 @@ def _short_entry(entry: dict[str, Any]) -> dict[str, Any]:
 
 def get_summary(repo: Path) -> dict[str, Any]:
     ensure_repo(repo)
-    status = parse_status_v2(
-        _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
-    )
+    try:
+        status = parse_status_v2(
+            _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
+        )
+    except ValueError as exc:
+        raise GitError("git_failed", f"unexpected git status output: {exc}") from exc
     branch = status["branch"]
     entries = status["entries"]
 
@@ -350,7 +418,10 @@ def get_summary(repo: Path) -> dict[str, Any]:
 
     changed = [entry["path"] for entry in entries]
 
-    config_map = parse_config_z(_run_git(repo, ["config", "--list", "-z"]))
+    try:
+        config_map = parse_config_z(_run_git(repo, ["config", "--list", "-z"]))
+    except ValueError as exc:
+        raise GitError("git_failed", f"unexpected git config output: {exc}") from exc
     config_out: dict[str, str] = {}
     for key in CONFIG_ALLOWLIST:
         if key in config_map:
@@ -415,23 +486,36 @@ def get_diff(
     preview_lines: int,
 ) -> dict[str, Any]:
     ensure_repo(repo)
-    mode: list[str] = ["diff"]
+    # --no-textconv / --no-ext-diff: a repository must not be able to
+    # make this read-only query execute commands from its own config
+    # (diff.<driver>.textconv, diff.external).
+    mode: list[str] = ["diff", "--no-textconv", "--no-ext-diff"]
     if staged:
         mode.append("--cached")
     if base is not None:
         _validate_base(repo, base)
         mode.append(base)
 
-    name_status = parse_name_status_z(_run_git(repo, [*mode, "--name-status", "-z"]))
-    numstat = parse_numstat_z(_run_git(repo, [*mode, "--numstat", "-z"]))
+    try:
+        name_status = parse_name_status_z(
+            _run_git(repo, [*mode, "--name-status", "-z"])
+        )
+        numstat = parse_numstat_z(_run_git(repo, [*mode, "--numstat", "-z"]))
+    except ValueError as exc:
+        raise GitError("git_failed", f"unexpected git diff output: {exc}") from exc
 
     previews: dict[str, list[str]] = {}
     preview_truncated = False
     if preview_lines > 0 and name_status:
         patch = _run_git(repo, [*mode, "--no-color", "-U0"])
-        previews, preview_truncated = parse_patch_previews(
-            patch, preview_lines, DIFF_PREVIEW_TOTAL_CAP
-        )
+        try:
+            previews, preview_truncated = parse_patch_previews(
+                patch, preview_lines, DIFF_PREVIEW_TOTAL_CAP
+            )
+        except ValueError as exc:
+            raise GitError(
+                "git_failed", f"unexpected git diff output: {exc}"
+            ) from exc
 
     files: list[dict[str, Any]] = []
     for item in name_status[:DIFF_FILES_CAP]:

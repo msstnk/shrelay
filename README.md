@@ -325,7 +325,7 @@ values):
 | `max_sessions` | `32` | Maximum concurrent running sessions |
 | `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
-| `max_file_bytes` | `104857600` | File size limit for `GET /file` and `PUT /file` (bytes) |
+| `max_file_bytes` | `104857600` | File size limit for `GET /file`, `GET /file/meta`, `PUT /file` and `POST /patch` (bytes) |
 | `extra_allowed_dirs` | `["/tmp"]` | Extra directories besides the root: allowed as an exec `cwd`, and file and git paths may address them by absolute path |
 | `access_common_name` | `YOUR_ACCESS_TOKEN_ID` in the generated file | Access service token Client ID matched against the JWT `common_name` claim; empty disables the check |
 | `access_team_domain` | `""` | Cloudflare One team domain; together with `access_aud`, enables JWT signature verification |
@@ -446,9 +446,13 @@ Every request must carry these headers:
 
 Errors are JSON:
 `{"error": {"code": "...", "message": "..."}}`. JSON request bodies
-are limited to 1 MiB. File paths are relative to the daemon's root
-directory; paths that escape it are rejected with `400`
-(`invalid_path`).
+are limited to 1 MiB; the body is read incrementally and rejected
+with `413` as soon as it exceeds the limit, so the limit also
+bounds how much a single JSON request can make the daemon buffer.
+File paths are relative to the daemon's root directory, or
+absolute paths under the root directory or an `extra_allowed_dirs`
+entry; paths that escape the allowed directories are rejected
+with `400` (`invalid_path`).
 
 Error codes used across the API:
 
@@ -456,13 +460,14 @@ Error codes used across the API:
 | ------ | ----------- | ------- |
 | 400 | `invalid_*` (e.g. `invalid_path`, `invalid_json`, `invalid_cwd`, `invalid_diff`, `invalid_query`, `invalid_ref`, `invalid_expect`), `is_directory`, `not_a_repository` | The request itself is invalid |
 | 401 | `unauthorized` | The daemon's Bearer token is missing or wrong |
-| 403 | `forbidden`, `access_jwt_invalid`, `access_identity_mismatch` | The Cloudflare Access layer rejected the caller's identity |
+| 403 | `forbidden`, `access_jwt_invalid`, `access_identity_mismatch` | The caller's identity or source address was rejected: `forbidden` is the daemon's own CIDR allowlist; the other two codes are the Cloudflare Access identity checks |
 | 404 | `not_found` | No such session or file |
 | 405 | `method_not_allowed` | The method is not supported on this path |
-| 409 | `conflict`, `patch_conflict`, `session_exited`, `broken_pipe` | A state conflict: a hash mismatch, the file exists and overwrite is off, a diff does not apply, or the session has already exited |
+| 409 | `conflict`, `patch_conflict`, `session_exited`, `session_running`, `broken_pipe` | A state conflict: a hash mismatch, the file exists and overwrite is off, a diff does not apply, the session has already exited, or a session cannot be deleted while it is still running |
 | 411 | `length_required` | A file upload without a Content-Length |
 | 413 | `payload_too_large`, `too_large` | A JSON body over 1 MiB, or a file over the size limit |
 | 416 | `range_not_satisfiable` | A read offset beyond the end of the file |
+| 429 | `too_many_sessions` | The maximum number of concurrently running sessions was reached |
 | 500 | `io_error`, `spawn_failed`, `git_failed` | A failure on the daemon side |
 
 ### Example responses
@@ -475,7 +480,7 @@ finished inside the wait window:
   "session_id": "0f3c2a10-7b1d-4e52-9a01-2c4d6e8f0a1b",
   "command": "git -C repo log --oneline -1",
   "pid": 12345,
-  "started_at": 1765276800.0,
+  "started_at": "2025-12-09T12:00:00+09:00",
   "elapsed_sec": 0.42,
   "status": "exited",
   "exit_code": 0,
@@ -674,7 +679,10 @@ hunks are verified before anything is written). Body (JSON):
   lines (and a `diff --git` line) are optional - hunks alone are
   enough - but when header lines are present, the file names in
   them (with the conventional `a/` and `b/` prefixes stripped)
-  must agree with each other and with `path`; a mismatch is
+  must agree with each other and with the target file's resolved
+  path relative to its anchor directory (the root directory, or
+  the `extra_allowed_dirs` entry it lives under) - for a plain
+  root-relative `path` the two are the same. A mismatch is
   `invalid_diff`, as is any other line before the first hunk.
 
   A minimal valid `diff` value:
@@ -718,6 +726,12 @@ first 20 `changed_files`, `remotes` (userinfo is stripped from
 URLs), a `config` object limited to an allowlist (`user.name`,
 `user.email`, `init.defaultbranch`, and the current branch's
 `remote` / `merge`), and the 5 most recent log entries.
+
+`path` may also name a subdirectory of a work tree. The status
+entries (and the summary fields derived from them) are then given
+relative to that subdirectory, while `branch`, `head` and
+`recent_log` describe the whole repository. The same scoping
+applies to `/git/status` and `/git/diff`.
 
 ### `GET /git/status?path=<path>`
 

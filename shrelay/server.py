@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -166,7 +167,7 @@ async def auth_middleware(request: web.Request, handler):
     authorized = False
     if header is not None:
         scheme, sep, token = header.partition(" ")
-        if sep and scheme == "Bearer" and hmac.compare_digest(
+        if sep and scheme.lower() == "bearer" and hmac.compare_digest(
             token.encode("utf-8"), state.auth_token.encode("utf-8")
         ):
             authorized = True
@@ -222,6 +223,28 @@ def _has_raw_header(request: web.Request, name: str) -> bool:
     return _raw_header(request, name) is not None
 
 
+
+async def _read_body_limited(request: web.Request) -> bytes:
+    """Read the request body, aborting as soon as it passes the JSON limit.
+
+    The body is consumed chunk by chunk and the 413 is raised the
+    moment the limit is exceeded, so a JSON endpoint never buffers
+    more than MAX_REQUEST_BODY_BYTES plus one chunk.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.content.iter_any():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_REQUEST_BODY_BYTES:
+            raise ApiError(
+                413, "payload_too_large", "request body exceeds 1 MiB"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _read_json_body(
     request: web.Request, allow_empty: bool = False
 ) -> dict[str, Any]:
@@ -238,12 +261,10 @@ async def _read_json_body(
 
     try:
         raw = await asyncio.wait_for(
-            request.read(), timeout=REQUEST_IO_TIMEOUT_SEC
+            _read_body_limited(request), timeout=REQUEST_IO_TIMEOUT_SEC
         )
     except asyncio.TimeoutError:
         raise ApiError(400, "invalid_request", "request body read timed out")
-    if len(raw) > MAX_REQUEST_BODY_BYTES:
-        raise ApiError(413, "payload_too_large", "request body exceeds 1 MiB")
 
     if not raw:
         if allow_empty:
@@ -331,6 +352,8 @@ async def _get_session(request: web.Request) -> web.Response:
             raise ApiError(
                 400, "invalid_query", "timeout must be between 0 and 55"
             )
+        if not math.isfinite(timeout_val):
+            raise ApiError(400, "invalid_query", "timeout must be finite")
 
     expect_raw = _q(query, "expect")
     expect_pattern: Optional[re.Pattern[str]] = None
@@ -404,8 +427,6 @@ async def _delete_session(request: web.Request) -> web.Response:
             409, "session_running", "cannot delete a running session"
         )
     return _ok({"deleted": True})
-
-
 
 
 def _display_path(state: DaemonState, target: Path) -> str:
@@ -494,7 +515,6 @@ async def _git_diff(request: web.Request) -> web.Response:
     return _ok({"path": _display_path(state, repo), **result})
 
 
-
 def _compile_expect(raw: Any) -> Optional[re.Pattern[str]]:
     """Compile an expect regex, or None when the field is absent."""
     if raw is None:
@@ -530,6 +550,8 @@ async def _exec(request: web.Request) -> web.Response:
         if wait_sec_raw < 0:
             raise ApiError(400, "invalid_wait_sec", "wait_sec must be >= 0")
         wait_sec = float(wait_sec_raw)
+        if not math.isfinite(wait_sec):
+            raise ApiError(400, "invalid_wait_sec", "wait_sec must be finite")
     wait_sec = min(wait_sec, state.max_wait)
 
     expect_pattern = _compile_expect(body.get("expect"))
@@ -618,7 +640,7 @@ async def _input(request: web.Request) -> web.Response:
         )
 
     try:
-        session.write_stdin(data=data, eof=eof)
+        await asyncio.to_thread(session.write_stdin, data=data, eof=eof)
     except RuntimeError:
         raise ApiError(409, "session_exited", "session has already exited")
     except (BrokenPipeError, OSError):
@@ -696,12 +718,14 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
 
     raw_path = _q(query, "path")
     try:
-        fh = os.fdopen(
-            open_beneath(
-                state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
-            ),
-            "rb",
+        fd = await asyncio.to_thread(
+            open_beneath,
+            state.root_dir,
+            raw_path,
+            os.O_RDONLY | os.O_CLOEXEC,
+            extra_dirs=state.extra_cwd_dirs,
         )
+        fh = os.fdopen(fd, "rb")
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
     except (FileNotFoundError, NotADirectoryError):
@@ -764,8 +788,12 @@ async def _get_file_meta(request: web.Request) -> web.Response:
     state = _state(request)
     raw_path = _q(request.query, "path")
     try:
-        fd = open_beneath(
-            state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
+        fd = await asyncio.to_thread(
+            open_beneath,
+            state.root_dir,
+            raw_path,
+            os.O_RDONLY | os.O_CLOEXEC,
+            extra_dirs=state.extra_cwd_dirs,
         )
     except ValueError as exc:
         raise ApiError(400, "invalid_path", str(exc))
@@ -776,6 +804,13 @@ async def _get_file_meta(request: web.Request) -> web.Response:
 
     fst = os.fstat(fd)
     is_dir = stat.S_ISDIR(fst.st_mode)
+    if not is_dir and fst.st_size > state.max_file_bytes:
+        os.close(fd)
+        raise ApiError(
+            413,
+            "too_large",
+            f"file size exceeds limit ({state.max_file_bytes} bytes)",
+        )
     sha256_hex: Optional[str] = None
     if is_dir:
         os.close(fd)
@@ -841,7 +876,8 @@ async def _get_dir(request: web.Request) -> web.Response:
     state = _state(request)
     raw_path = _q(request.query, "path")
     try:
-        dir_fd = open_beneath(
+        dir_fd = await asyncio.to_thread(
+            open_beneath,
             state.root_dir,
             raw_path,
             os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -930,7 +966,7 @@ async def _put_file(request: web.Request) -> web.Response:
     if target == state.root_dir:
         raise ApiError(400, "is_directory", "target path is a directory")
 
-    with state.path_locks.acquire(target):
+    async with state.path_locks.acquire(target):
         try:
             target = resolve_transfer_path(
                 state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
@@ -942,6 +978,7 @@ async def _put_file(request: web.Request) -> web.Response:
             raise ApiError(400, "is_directory", "target path is a directory")
 
         existed = False
+        existing_mode: Optional[int] = None
         try:
             st = target.stat()
             if stat.S_ISDIR(st.st_mode):
@@ -949,6 +986,7 @@ async def _put_file(request: web.Request) -> web.Response:
                     400, "is_directory", "target path is a directory"
                 )
             existed = True
+            existing_mode = stat.S_IMODE(st.st_mode)
         except FileNotFoundError:
             if target.is_symlink():
                 existed = True
@@ -1067,6 +1105,8 @@ async def _put_file(request: web.Request) -> web.Response:
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
                     0o644,
                 )
+            if existing_mode is not None:
+                os.fchmod(tmp_fd, existing_mode)
             with os.fdopen(tmp_fd, "wb") as fh:
                 async for chunk in request.content.iter_any():
                     if not chunk:
@@ -1144,7 +1184,7 @@ async def _patch(request: web.Request) -> web.Response:
     if target == state.root_dir:
         raise ApiError(400, "is_directory", "target path is a directory")
 
-    with state.path_locks.acquire(target):
+    async with state.path_locks.acquire(target):
         try:
             target = resolve_transfer_path(
                 state.root_dir, raw_path, extra_dirs=state.extra_cwd_dirs, allow_empty=False, check_parent=True
@@ -1173,6 +1213,7 @@ async def _patch(request: web.Request) -> web.Response:
 
         with fh:
             fst = os.fstat(fh.fileno())
+            existing_mode = stat.S_IMODE(fst.st_mode)
             if stat.S_ISDIR(fst.st_mode):
                 raise ApiError(
                     400, "is_directory", "target path is a directory"
@@ -1257,6 +1298,7 @@ async def _patch(request: web.Request) -> web.Response:
                     0o644,
                     dir_fd=parent_fd,
                 )
+                os.fchmod(tmp_fd, existing_mode)
                 with os.fdopen(tmp_fd, "wb") as out:
                     out.write(new_raw)
                     out.flush()
@@ -1271,6 +1313,7 @@ async def _patch(request: web.Request) -> web.Response:
                 with open(tmp_path, "wb") as out:
                     out.write(new_raw)
                     out.flush()
+                os.chmod(tmp_path, existing_mode)
                 os.replace(tmp_path, target)
 
         try:
