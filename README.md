@@ -578,3 +578,39 @@ hunks are verified before anything is written). Body (JSON):
 
 Returns `{path, size, sha256, hunks_applied, lines_added,
 lines_removed}`. 409 on context mismatch.
+
+
+### `GET /git/status?path=<path>`
+
+Returns the parsed output of `git status --porcelain=v2 -z --branch`
+for the work tree at `path` (default: the root directory): a `branch`
+object (`oid`, `head`, `detached`, `upstream`, `ahead`, `behind`)
+and `entries`, each `{x, y, path, orig_path, kind}` with `kind` one
+of `changed`, `untracked`, `unmerged`. A path that is not inside a
+git work tree returns 400 (`not_a_repository`).
+
+### `GET /git/summary?path=<path>`
+
+A one-request overview of the repository at `path`, digested for a
+first look: `branch`, `upstream`, `ahead` / `behind`, the `head`
+commit (hash, subject, author, timestamp), a `dirty` flag, change
+`counts` (`staged`, `unstaged`, `untracked`, `conflicted`), the
+first 20 `changed_files`, `remotes` (userinfo is stripped from
+URLs), a `config` object limited to an allowlist (`user.name`,
+`user.email`, `init.defaultbranch`, and the current branch's
+`remote` / `merge`), and the 5 most recent log entries.
+
+### `GET /git/diff?path=<path>&base=<ref>&staged=0|1&preview=<n>`
+
+Per-file change list for the repository at `path`. Each entry is
+`{path, status, orig_path, added, deleted, preview}`; the counts
+come from `--numstat -z` (binary files report `null`), the names
+and statuses from `--name-status -z`. `preview` holds at most
+`preview` lines (default 12, maximum 40, 0 disables) taken from the
+patch text: the `@@` hunk headers and the `+` / `-` lines only.
+At most 50 files are returned and preview lines are capped at 200
+in total; `truncated` says when a cap cut something. With no
+parameters the diff is the working tree against the index;
+`staged=1` diffs the index against HEAD; `base=<ref>` diffs against
+that commit. Untracked files never appear in a diff; see
+`/git/status` for those.

@@ -26,6 +26,7 @@ from .auth import (
     decode_access_jwt_claims,
     reverse_hostname,
 )
+from .gitops import GitError, get_diff, get_status, get_summary
 from .locks import PathLockManager
 from .patching import PatchError, _is_sha256_hex, apply_unified_diff
 from .paths import (
@@ -381,6 +382,79 @@ async def _delete_session(request: web.Request) -> web.Response:
             409, "session_running", "cannot delete a running session"
         )
     return _ok({"deleted": True})
+
+
+
+def _git_repo(request: web.Request) -> Path:
+    state = _state(request)
+    raw = _q(request.query, "path")
+    try:
+        return resolve_transfer_path(state.root_dir, raw, allow_empty=True)
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", str(exc)) from exc
+
+
+def _git_api_error(exc: GitError) -> ApiError:
+    status = 500 if exc.code == "git_failed" else 400
+    return ApiError(status, exc.code, exc.message)
+
+
+async def _git_status(request: web.Request) -> web.Response:
+    state = _state(request)
+    repo = _git_repo(request)
+    try:
+        result = await asyncio.to_thread(get_status, repo)
+    except GitError as exc:
+        raise _git_api_error(exc) from exc
+    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
+
+
+async def _git_summary(request: web.Request) -> web.Response:
+    state = _state(request)
+    repo = _git_repo(request)
+    try:
+        result = await asyncio.to_thread(get_summary, repo)
+    except GitError as exc:
+        raise _git_api_error(exc) from exc
+    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
+
+
+async def _git_diff(request: web.Request) -> web.Response:
+    state = _state(request)
+    repo = _git_repo(request)
+    query = request.query
+
+    base = _q(query, "base")
+
+    staged_raw = _q(query, "staged")
+    staged = False
+    if staged_raw is not None:
+        if staged_raw in ("1", "true"):
+            staged = True
+        elif staged_raw in ("0", "false"):
+            staged = False
+        else:
+            raise ApiError(
+                400, "invalid_query", "staged must be 1, 0, true or false"
+            )
+
+    preview_raw = _q(query, "preview")
+    preview = 12
+    if preview_raw is not None:
+        try:
+            preview = int(preview_raw)
+        except ValueError:
+            raise ApiError(400, "invalid_query", "preview must be an integer")
+        if preview < 0 or preview > 40:
+            raise ApiError(
+                400, "invalid_query", "preview must be between 0 and 40"
+            )
+
+    try:
+        result = await asyncio.to_thread(get_diff, repo, base, staged, preview)
+    except GitError as exc:
+        raise _git_api_error(exc) from exc
+    return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
 
 
 async def _exec(request: web.Request) -> web.Response:
@@ -1196,4 +1270,7 @@ def create_app(
     app.router.add_get("/file/meta", _get_file_meta)
     app.router.add_get("/dir", _get_dir)
     app.router.add_put("/file", _put_file)
+    app.router.add_get("/git/status", _git_status)
+    app.router.add_get("/git/summary", _git_summary)
+    app.router.add_get("/git/diff", _git_diff)
     return app
