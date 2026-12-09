@@ -22,6 +22,8 @@ def _is_sha256_hex(value: str) -> bool:
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s.*)?$")
 
+_NO_NEWLINE_MARKER = "\\ No newline at end of file"
+
 
 def _split_text_lines(text: str) -> tuple[list[str], bool]:
     """Split text into lines without terminators plus a trailing-newline flag."""
@@ -196,6 +198,11 @@ def apply_unified_diff(
             tag = body[0]
             content = body[1:]
             if tag == "\\":
+                if body != _NO_NEWLINE_MARKER:
+                    raise PatchError(
+                        "invalid_diff",
+                        f"unexpected line inside hunk body: {body!r}",
+                    )
                 _apply_marker()
                 i += 1
                 continue
@@ -228,6 +235,11 @@ def apply_unified_diff(
 
         # A marker for the final body line arrives after the counts are met.
         if i < n and diff_lines[i].startswith("\\"):
+            if diff_lines[i] != _NO_NEWLINE_MARKER:
+                raise PatchError(
+                    "invalid_diff",
+                    f"unexpected line after hunk body: {diff_lines[i]!r}",
+                )
             _apply_marker()
             i += 1
 

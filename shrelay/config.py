@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shlex
@@ -69,7 +70,10 @@ def _cfg_number(
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _config_type_error(config_path, key, "a number")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        _config_type_error(config_path, key, "a finite number")
+    return result
 
 
 def _cfg_string_list(
@@ -389,6 +393,20 @@ def parse_and_validate_args(
 
     if not (1 <= args.port <= 65535):
         sys.stderr.write(f"error: --port must be between 1 and 65535 (got {args.port})\n")
+        sys.exit(2)
+    if not all(
+        math.isfinite(v)
+        for v in (
+            args.default_wait,
+            args.max_wait,
+            args.session_ttl,
+            args.term_grace,
+        )
+    ):
+        sys.stderr.write(
+            "error: --default-wait, --max-wait, --session-ttl and "
+            "--term-grace must be finite\n"
+        )
         sys.exit(2)
     if args.default_wait < 0 or args.max_wait < 0:
         sys.stderr.write("error: --default-wait and --max-wait must be >= 0\n")
