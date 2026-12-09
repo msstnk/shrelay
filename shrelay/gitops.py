@@ -40,25 +40,66 @@ class GitError(Exception):
         self.message = message
 
 
+# Global options applied to every git invocation. The -c overrides
+# neutralise repository configuration that would otherwise make a
+# read-only query execute programs supplied by the repository
+# itself: a filesystem-monitor program (consulted by status and
+# worktree diff) and a signature-verification program (consulted
+# by log). --no-optional-locks keeps read-only queries from taking
+# optional locks, which is what makes status refresh and write
+# the index.
+_BASE_GIT_ARGS = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "log.showSignature=false",
+]
+
+# The only environment variables a git child may inherit. Anything
+# else -- in particular every GIT_* and LD_* variable -- is
+# dropped, so the daemon's own environment cannot redirect the
+# child to a different repository or configuration.
+_ENV_ALLOWLIST = ("PATH", "HOME", "TMPDIR", "LANG")
+_ENV_ALLOWLIST_PREFIXES = ("LC_",)
+
+
+def _git_env() -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _ENV_ALLOWLIST or key.startswith(_ENV_ALLOWLIST_PREFIXES)
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    return env
+
+
 def _run_git(repo: Path, args: list[str]) -> bytes:
     """Run git and return stdout, with a timeout and an output cap.
 
-    stdout is read incrementally and the process is killed once the
-    captured output passes GIT_OUTPUT_CAP_BYTES, so a pathological
-    repository cannot make the daemon buffer unbounded output.
-    stderr is drained concurrently (keeping only the first bytes,
-    which are all the error path needs) so the child never blocks
-    on a full stderr pipe.
+    stdout is read incrementally on a worker thread and the process
+    is killed once the captured output passes GIT_OUTPUT_CAP_BYTES,
+    so a pathological repository cannot make the daemon buffer
+    unbounded output. stderr is drained concurrently (keeping only
+    the first bytes, which are all the error path needs) so the
+    child never blocks on a full stderr pipe.
+
+    The caller waits for the reader thread with the timeout as its
+    deadline instead of reading the pipe itself. A descendant of
+    the git process can inherit the stdout pipe and postpone EOF
+    indefinitely; the deadline must hold even then. On timeout the
+    process is killed and GitError is raised without waiting for
+    the reader -- the stranded daemon thread exits whenever the
+    pipe finally closes, and it only ever touches its own result
+    dict.
     """
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["LC_ALL"] = "C"
     try:
         proc = subprocess.Popen(
-            ["git", "-C", str(repo), *args],
+            ["git", *_BASE_GIT_ARGS, "-C", str(repo), *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=_git_env(),
         )
     except OSError as exc:
         raise GitError("git_failed", f"failed to run git: {exc}") from exc
@@ -80,45 +121,54 @@ def _run_git(repo: Path, args: list[str]) -> bytes:
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
 
-    state = {"timed_out": False, "exceeded": False}
+    result: dict[str, Any] = {
+        "chunks": [],
+        "total": 0,
+        "exceeded": False,
+        "error": None,
+    }
 
-    def _timeout_kill() -> None:
-        state["timed_out"] = True
-        proc.kill()
-
-    timer = threading.Timer(GIT_TIMEOUT_SEC, _timeout_kill)
-    timer.start()
-    chunks: list[bytes] = []
-    total = 0
-    try:
+    def _read_stdout() -> None:
         assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > GIT_OUTPUT_CAP_BYTES:
-                state["exceeded"] = True
-                proc.kill()
-                break
-            chunks.append(chunk)
-        proc.wait()
-    finally:
-        timer.cancel()
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                result["total"] += len(chunk)
+                if result["total"] > GIT_OUTPUT_CAP_BYTES:
+                    result["exceeded"] = True
+                    proc.kill()
+                    break
+                result["chunks"].append(chunk)
+        except OSError as exc:
+            result["error"] = exc
+
+    reader_thread = threading.Thread(target=_read_stdout, daemon=True)
+    reader_thread.start()
+    reader_thread.join(GIT_TIMEOUT_SEC)
+    if reader_thread.is_alive():
+        proc.kill()
+        raise GitError("git_failed", "git command timed out")
+    if result["error"] is not None:
+        proc.kill()
+    proc.wait()
     stderr_thread.join(timeout=2.0)
 
-    if state["exceeded"]:
+    if result["exceeded"]:
         raise GitError(
             "git_failed",
             f"git {args[0]} output exceeded {GIT_OUTPUT_CAP_BYTES} bytes",
         )
-    if state["timed_out"]:
-        raise GitError("git_failed", "git command timed out")
+    if result["error"] is not None:
+        raise GitError(
+            "git_failed", f"failed to read git output: {result['error']}"
+        ) from result["error"]
     if proc.returncode != 0:
         stderr = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
         first = stderr.split("\n")[0] if stderr else "unknown error"
         raise GitError("git_failed", f"git {args[0]} failed: {first}")
-    return b"".join(chunks)
+    return b"".join(result["chunks"])
 
 
 def ensure_repo(repo: Path) -> None:
@@ -132,6 +182,48 @@ def ensure_repo(repo: Path) -> None:
         ) from None
     if out.strip() != b"true":
         raise GitError("not_a_repository", "path is not inside a git work tree")
+    _ensure_repo_pinned(repo)
+
+
+def _ensure_repo_pinned(repo: Path) -> None:
+    """Refuse a repository whose git directory is outside its work tree.
+
+    Git, not the caller, decides which repository a path belongs
+    to: a `.git` file can point at a git directory anywhere on
+    disk, and discovery can climb to an ancestor repository. The
+    queries in this module must describe the repository the caller
+    addressed, so the discovered work-tree root must contain the
+    addressed path, and the discovered git directory must lie
+    inside that work tree (its `.git`, in the normal layout). That
+    accepts the normal layout and any subdirectory of a repository,
+    and refuses a planted `.git` pointer, a separate git directory,
+    and a linked work tree whose main repository is elsewhere.
+    """
+    try:
+        out = _run_git(
+            repo, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]
+        )
+    except GitError:
+        raise GitError(
+            "not_a_repository", "could not resolve the repository location"
+        ) from None
+    lines = _decode(out).splitlines()
+    if len(lines) != 2:
+        raise GitError(
+            "not_a_repository", "could not resolve the repository location"
+        )
+    toplevel = Path(lines[0]).resolve()
+    gitdir = Path(lines[1]).resolve()
+    resolved = repo.resolve()
+    if resolved != toplevel and not resolved.is_relative_to(toplevel):
+        raise GitError(
+            "not_a_repository", "path is outside the repository work tree"
+        )
+    if not gitdir.is_relative_to(toplevel):
+        raise GitError(
+            "not_a_repository",
+            "repository git directory is outside its work tree",
+        )
 
 
 def _decode(data: bytes) -> str:
@@ -316,14 +408,20 @@ def parse_numstat_z(data: bytes) -> dict[str, dict[str, Optional[int]]]:
 
 
 def mask_url(url: str) -> str:
-    """Strip userinfo (possible credentials) from a scheme URL."""
+    """Strip credentials from a scheme URL.
+
+    Userinfo may carry a password or token, and credentials can
+    also ride in the query string or fragment, so all three are
+    removed.
+    """
     if "://" not in url:
         return url
     scheme, rest = url.split("://", 1)
     authority, slash, tail = rest.partition("/")
     if "@" in authority:
         authority = authority.rsplit("@", 1)[1]
-    return scheme + "://" + authority + (slash + tail if slash else "")
+    masked = scheme + "://" + authority + (slash + tail if slash else "")
+    return masked.split("?", 1)[0].split("#", 1)[0]
 
 
 def parse_patch_previews(
@@ -373,7 +471,7 @@ def get_status(repo: Path) -> dict[str, Any]:
         return parse_status_v2(
             _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
         )
-    except ValueError as exc:
+    except (ValueError, IndexError) as exc:
         raise GitError("git_failed", f"unexpected git status output: {exc}") from exc
 
 
@@ -399,7 +497,7 @@ def get_summary(repo: Path) -> dict[str, Any]:
         status = parse_status_v2(
             _run_git(repo, ["status", "--porcelain=v2", "-z", "--branch"])
         )
-    except ValueError as exc:
+    except (ValueError, IndexError) as exc:
         raise GitError("git_failed", f"unexpected git status output: {exc}") from exc
     branch = status["branch"]
     entries = status["entries"]
@@ -419,8 +517,12 @@ def get_summary(repo: Path) -> dict[str, Any]:
     changed = [entry["path"] for entry in entries]
 
     try:
-        config_map = parse_config_z(_run_git(repo, ["config", "--list", "-z"]))
-    except ValueError as exc:
+        # --no-includes: a repository must not make this query read
+        # other files through include.path directives.
+        config_map = parse_config_z(
+            _run_git(repo, ["config", "--list", "-z", "--no-includes"])
+        )
+    except (ValueError, IndexError) as exc:
         raise GitError("git_failed", f"unexpected git config output: {exc}") from exc
     config_out: dict[str, str] = {}
     for key in CONFIG_ALLOWLIST:
@@ -501,7 +603,7 @@ def get_diff(
             _run_git(repo, [*mode, "--name-status", "-z"])
         )
         numstat = parse_numstat_z(_run_git(repo, [*mode, "--numstat", "-z"]))
-    except ValueError as exc:
+    except (ValueError, IndexError) as exc:
         raise GitError("git_failed", f"unexpected git diff output: {exc}") from exc
 
     previews: dict[str, list[str]] = {}
@@ -512,7 +614,7 @@ def get_diff(
             previews, preview_truncated = parse_patch_previews(
                 patch, preview_lines, DIFF_PREVIEW_TOTAL_CAP
             )
-        except ValueError as exc:
+        except (ValueError, IndexError) as exc:
             raise GitError(
                 "git_failed", f"unexpected git diff output: {exc}"
             ) from exc
