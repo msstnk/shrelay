@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 import signal
 import os
 import subprocess
@@ -315,6 +316,58 @@ class Session:
             with self.lock:
                 if self.total_lines >= from_line or self.status != "running":
                     return
+            self.activity_event.wait(remaining)
+
+
+    def find_match(
+        self, pattern: re.Pattern[str], from_line: int
+    ) -> Optional[int]:
+        """Return the seq of the first retained line >= from_line that
+        matches pattern, or None. Only lines still in the buffer are
+        searched; dropped lines are gone."""
+        with self.lock:
+            for seq, text, _nbytes in self.lines:
+                if seq >= from_line and pattern.search(text):
+                    return seq
+            return None
+
+    def wait_for_match(
+        self,
+        pattern: re.Pattern[str],
+        from_line: int,
+        timeout: float,
+    ) -> Optional[int]:
+        """Block until a retained line >= from_line matches pattern,
+        the session exits, or timeout seconds elapse, whichever
+        comes first. Returns the matching line's seq, or None.
+
+        The scan cursor only moves forward, so each line is tested
+        at most once per call, and the regex runs outside the lock
+        on a snapshot. Safe to call from any thread.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        cursor = from_line
+        while True:
+            with self.lock:
+                snapshot = [
+                    (seq, text)
+                    for seq, text, _n in self.lines
+                    if seq >= cursor
+                ]
+                running = self.status == "running"
+            for seq, text in snapshot:
+                if pattern.search(text):
+                    return seq
+                cursor = seq + 1
+            if not running:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self.activity_event.clear()
+            with self.lock:
+                if self.total_lines >= cursor or self.status != "running":
+                    continue
             self.activity_event.wait(remaining)
 
     def write_stdin(self, data: str, eof: bool) -> None:

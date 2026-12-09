@@ -72,7 +72,10 @@ typing.*
   remotely and read their output. A call waits five seconds by
   default, then returns while the command keeps running; a running
   command takes input, signals, and stop requests, and its output
-  stays retrievable for five minutes after it finishes.
+  stays retrievable for five minutes after it finishes. A wait can
+  also end on an `expect` regex: the call returns as soon as an
+  output line matches, so an agent can wait for a ready line or a
+  step marker without polling.
 - **Confined file access**: the file API (upload, download, patch,
   listing) works only inside one directory tree you choose, which
   keeps an agent's file edits from landing in the wrong place.
@@ -448,7 +451,7 @@ Error codes used across the API:
 
 | Status | Error codes | Meaning |
 | ------ | ----------- | ------- |
-| 400 | `invalid_*` (e.g. `invalid_path`, `invalid_json`, `invalid_cwd`, `invalid_diff`, `invalid_query`, `invalid_ref`), `is_directory`, `not_a_repository` | The request itself is invalid |
+| 400 | `invalid_*` (e.g. `invalid_path`, `invalid_json`, `invalid_cwd`, `invalid_diff`, `invalid_query`, `invalid_ref`, `invalid_expect`), `is_directory`, `not_a_repository` | The request itself is invalid |
 | 401 | `unauthorized` | The daemon's Bearer token is missing or wrong |
 | 403 | `forbidden`, `access_jwt_invalid`, `access_identity_mismatch` | The Cloudflare Access layer rejected the caller's identity |
 | 404 | `not_found` | No such session or file |
@@ -538,6 +541,13 @@ Body (JSON):
   `extra_allowed_dirs`; anything else is 400.
 - `env` (object, optional): environment variables merged over the
   daemon's environment. Values must be strings.
+- `expect` (string, optional): a regular expression. The wait
+  also ends as soon as a buffered output line matches it, before
+  the command exits; the response then carries
+  `expect_matched: true` and `matched_line` (the matching line's
+  number). The command keeps running either way. Matching is per
+  line, over the lines still in the buffer. An invalid regex is
+  400 (`invalid_expect`).
 
 Returns the session object plus `output` (last 80 lines),
 `total_lines`, `first_line`, `dropped_lines`, `dropped_bytes`.
@@ -565,6 +575,13 @@ pass (default 25, maximum 55), whichever comes first, before
 answering. This turns polling for new output into a single
 long-poll request: read with `from` set to the previous
 response's `last_line + 1`, follow, repeat.
+
+With `follow=1`, an `expect=<regex>` parameter can be added: the
+wait then also ends as soon as a line at or after M matches the
+regex, and the response carries `expect_matched` and
+`matched_line` as in `POST /exec`. This is the way to wait for a
+specific event in the output (a server ready line, a step
+marker) without polling. `expect` requires `follow`.
 
 Returns the session object plus `output`, `total_lines`,
 `first_line`, `last_line`, `dropped_lines`, `dropped_bytes`.
