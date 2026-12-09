@@ -21,6 +21,70 @@ from .util import (
 )
 
 
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_WAIT_SEC = 5.0
+DEFAULT_MAX_WAIT_SEC = 60.0
+DEFAULT_SESSION_TTL_SEC = 300.0
+DEFAULT_TERM_GRACE_SEC = 5.0
+DEFAULT_MAX_SESSIONS = 32
+DEFAULT_MAX_OUTPUT_BYTES = 10485760
+DEFAULT_MAX_TOTAL_BYTES = 209715200
+
+
+def _config_type_error(config_path: Path, key: str, want: str) -> None:
+    sys.stderr.write(
+        f"error: config '{config_path}': '{key}' must be {want}\n"
+    )
+    sys.exit(1)
+
+
+def _cfg_string(
+    config: dict[str, Any], config_path: Path, key: str
+) -> Optional[str]:
+    value = config.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _config_type_error(config_path, key, "a string")
+    return value
+
+
+def _cfg_int(
+    config: dict[str, Any], config_path: Path, key: str
+) -> Optional[int]:
+    value = config.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        _config_type_error(config_path, key, "an integer")
+    return value
+
+
+def _cfg_number(
+    config: dict[str, Any], config_path: Path, key: str
+) -> Optional[float]:
+    value = config.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _config_type_error(config_path, key, "a number")
+    return float(value)
+
+
+def _cfg_string_list(
+    config: dict[str, Any], config_path: Path, key: str
+) -> Optional[list[str]]:
+    value = config.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(
+        isinstance(entry, str) for entry in value
+    ):
+        _config_type_error(config_path, key, "a list of strings")
+    return list(value)
+
+
 def _load_config_file(config_path: Path) -> Optional[dict[str, Any]]:
     """Return the parsed config dict, or None when the file does not exist.
 
@@ -43,18 +107,28 @@ def _load_config_file(config_path: Path) -> Optional[dict[str, Any]]:
     return data
 
 
-def _create_config_file(config_path: Path, cwd: str, shell: str) -> str:
-    """Create the config file (mode 600) with a generated token; return the token."""
+def _create_config_file(
+    config_path: Path,
+    cwd: str,
+    shell: str,
+    values: dict[str, Any],
+) -> str:
+    """Create the config file (mode 600) with a generated token; return the token.
+
+    Every supported key is written out with its effective value, so
+    the generated file doubles as the list of available settings.
+    """
     token = secrets.token_urlsafe(32)
-    payload = {
+    payload: dict[str, Any] = {
         "auth_token": token,
         "cwd": cwd,
         "shell": shell,
-        "extra_allowed_dirs": list(DEFAULT_EXTRA_ALLOWED_DIRS),
-        "access_common_name": DUMMY_ACCESS_COMMON_NAME,
-        "access_team_domain": "",
-        "access_aud": "",
     }
+    payload.update(values)
+    payload["extra_allowed_dirs"] = list(DEFAULT_EXTRA_ALLOWED_DIRS)
+    payload["access_common_name"] = DUMMY_ACCESS_COMMON_NAME
+    payload["access_team_domain"] = ""
+    payload["access_aud"] = ""
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +238,22 @@ def parse_and_validate_args(
         help="Maximum file transfer size in bytes for GET/PUT /file (default: 104857600)",
     )
 
+    # Defaults stay None here: parse_and_validate_args resolves each
+    # option as CLI value, then config file value, then the built-in
+    # default. The help texts name the built-in defaults.
+    parser.set_defaults(
+        host=None,
+        port=None,
+        allow_cidr=None,
+        default_wait=None,
+        max_wait=None,
+        session_ttl=None,
+        term_grace=None,
+        max_sessions=None,
+        max_output_bytes=None,
+        max_total_bytes=None,
+        max_file_bytes=None,
+    )
     args = parser.parse_args(argv, namespace=_Args())
 
     config_path = (
@@ -236,9 +326,64 @@ def parse_and_validate_args(
                 sys.exit(1)
             if isinstance(cfg_val, str):
                 setattr(args, key, cfg_val)
+        cfg_host = _cfg_string(config, config_path, "host")
+        if args.host is None and cfg_host is not None:
+            args.host = cfg_host
+        cfg_port = _cfg_int(config, config_path, "port")
+        if args.port is None and cfg_port is not None:
+            args.port = cfg_port
+        cfg_cidr = _cfg_string_list(config, config_path, "allow_cidr")
+        if args.allow_cidr is None and cfg_cidr is not None:
+            args.allow_cidr = cfg_cidr
+        cfg_default_wait = _cfg_number(config, config_path, "default_wait")
+        if args.default_wait is None and cfg_default_wait is not None:
+            args.default_wait = cfg_default_wait
+        cfg_max_wait = _cfg_number(config, config_path, "max_wait")
+        if args.max_wait is None and cfg_max_wait is not None:
+            args.max_wait = cfg_max_wait
+        cfg_session_ttl = _cfg_number(config, config_path, "session_ttl")
+        if args.session_ttl is None and cfg_session_ttl is not None:
+            args.session_ttl = cfg_session_ttl
+        cfg_term_grace = _cfg_number(config, config_path, "term_grace")
+        if args.term_grace is None and cfg_term_grace is not None:
+            args.term_grace = cfg_term_grace
+        cfg_max_sessions = _cfg_int(config, config_path, "max_sessions")
+        if args.max_sessions is None and cfg_max_sessions is not None:
+            args.max_sessions = cfg_max_sessions
+        cfg_max_output = _cfg_int(config, config_path, "max_output_bytes")
+        if args.max_output_bytes is None and cfg_max_output is not None:
+            args.max_output_bytes = cfg_max_output
+        cfg_max_total = _cfg_int(config, config_path, "max_total_bytes")
+        if args.max_total_bytes is None and cfg_max_total is not None:
+            args.max_total_bytes = cfg_max_total
+        cfg_max_file = _cfg_int(config, config_path, "max_file_bytes")
+        if args.max_file_bytes is None and cfg_max_file is not None:
+            args.max_file_bytes = cfg_max_file
         args.access_team_domain = normalize_team_domain(
             args.access_team_domain
         )
+    if args.host is None:
+        args.host = DEFAULT_HOST
+    if args.port is None:
+        args.port = DEFAULT_PORT
+    if args.allow_cidr is None:
+        args.allow_cidr = []
+    if args.default_wait is None:
+        args.default_wait = DEFAULT_WAIT_SEC
+    if args.max_wait is None:
+        args.max_wait = DEFAULT_MAX_WAIT_SEC
+    if args.session_ttl is None:
+        args.session_ttl = DEFAULT_SESSION_TTL_SEC
+    if args.term_grace is None:
+        args.term_grace = DEFAULT_TERM_GRACE_SEC
+    if args.max_sessions is None:
+        args.max_sessions = DEFAULT_MAX_SESSIONS
+    if args.max_output_bytes is None:
+        args.max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES
+    if args.max_total_bytes is None:
+        args.max_total_bytes = DEFAULT_MAX_TOTAL_BYTES
+    if args.max_file_bytes is None:
+        args.max_file_bytes = DEFAULT_MAX_FILE_BYTES
     if args.shell is None:
         args.shell = "bash -c"
 
@@ -301,7 +446,22 @@ def parse_and_validate_args(
 
     if config is None:
         args.auth_token = _create_config_file(
-            config_path, cwd=str(root_dir), shell=args.shell
+            config_path,
+            cwd=str(root_dir),
+            shell=args.shell,
+            values={
+                "host": args.host,
+                "port": args.port,
+                "allow_cidr": list(args.allow_cidr),
+                "default_wait": args.default_wait,
+                "max_wait": args.max_wait,
+                "session_ttl": args.session_ttl,
+                "term_grace": args.term_grace,
+                "max_sessions": args.max_sessions,
+                "max_output_bytes": args.max_output_bytes,
+                "max_total_bytes": args.max_total_bytes,
+                "max_file_bytes": args.max_file_bytes,
+            },
         )
         args.access_common_name = DUMMY_ACCESS_COMMON_NAME
         for entry in DEFAULT_EXTRA_ALLOWED_DIRS:

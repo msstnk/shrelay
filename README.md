@@ -21,16 +21,42 @@ must not be exposed in any other way.
 
 ## Contents
 
+- [Usage examples](#usage-examples)
 - [Diagram](#diagram)
 - [Features](#features)
-- [Configuration](#configuration)
 - [Setup and running](#setup-and-running)
 - [Using it with Muse.ai](#using-it-with-museai)
 - [Security notes](#security-notes)
+- [Configuration](#configuration)
+- [API](#api)
 - [Authorship](#authorship)
 - [License](#license)
 - [Trademarks](#trademarks)
-- [API](#api)
+
+## Usage examples
+
+![Muse tidying merged branches through shrelay](docs/branch_cleanup_exchange.png)
+
+*An actual exchange: Muse inspects this repository through
+shrelay, offers to delete the leftover merged branches, and
+carries it out (cute mistakes and all).*
+
+Three everyday jobs, in API terms:
+
+- **Run a command and follow its log**: `POST /exec` starts the
+  command as a session; poll it with
+  `GET /sessions/{session_id}?from=<next line>&follow=1` to watch
+  new output arrive until the command exits, instead of
+  re-fetching the whole log.
+- **Patch a file**: `POST /patch` sends a unified diff together
+  with the file's current SHA-256 (`expected_sha256`). The daemon
+  applies the diff only if the file still matches, and answers
+  409 otherwise, so an edit never lands on a file that changed
+  underneath it.
+- **Run the test suite**: `POST /exec` with the test command,
+  then read the finished session: the payload reports `status`
+  and `exit_code`, and its output tail carries the test summary,
+  without the full log passing through the caller.
 
 ## Diagram
 
@@ -67,125 +93,8 @@ typing.*
 - **No new privileges**: the daemon runs with no-new-privileges set,
   so commands it runs cannot gain root through sudo.
 
-## Configuration
-
-The daemon's first start creates `~/.config/shrelay.json` (mode 600)
-with a randomly generated `auth_token` and then exits, so the file
-can be edited before the daemon serves anything. Every later start
-finds the file in place and starts serving. Every request must carry at least
-`Authorization: Bearer <auth_token>`; a Cloudflare Access JWT
-check can apply on top, depending on the config (see the keys
-below and Security notes).
-
-An example, with placeholder values:
-
-```json
-{
-  "auth_token": "<BEARER_TOKEN>",
-  "cwd": "/home/user/your_project",
-  "shell": "bash -c",
-  "extra_allowed_dirs": [
-    "/tmp",
-    "~/additional_dir"
-  ],
-  "access_common_name": "YOUR_ACCESS_TOKEN_ID",
-  "access_team_domain": "https://<YOUR_TEAM_DOMAIN>.cloudflareaccess.com",
-  "access_aud": "<YOUR_APP_AUD>"
-}
-```
-
-The same file holds:
-
-- `auth_token` - the daemon's own Bearer token, generated randomly
-  on the first start. Every request must carry it as
-  `Authorization: Bearer <auth_token>`; treat it like a password,
-  because anyone who has it can call the daemon, subject only to
-  the Cloudflare Access layers in front of it
-- `cwd` - the root directory: the file API is confined to it, and it is
-  the default working directory for commands
-- `shell` - the command shell (default `bash -c`)
-- `extra_allowed_dirs` - extra directories allowed as an exec `cwd`
-  in addition to the root directory (default `["/tmp"]`; delete the
-  entry to revoke it)
-- `access_common_name` - when set to a Cloudflare Access service
-  token's Client ID, the daemon also verifies the `common_name` claim
-  of the Access JWT on every request. The generated config contains
-  the placeholder `YOUR_ACCESS_TOKEN_ID`, which matches nothing:
-  replace it with the real Client ID, or set it to an empty string to
-  disable this check
-- `access_team_domain` and `access_aud` - together these enable JWT
-  signature verification, which proves every request actually passed
-  through Cloudflare Access. When both are set, the daemon fetches
-  the public signing keys of Cloudflare Access from
-  `<access_team_domain>/cdn-cgi/access/certs`, selects the key
-  matching the JWT header's `kid`, and verifies the RS256 signature.
-  It then checks that `iss` matches the team domain, `aud` matches
-  the application's AUD tag, and `exp` is in the future. A request
-  that reaches the daemon by bypassing Cloudflare Access (e.g. hitting the
-  Cloudflare Tunnel directly) cannot carry a valid JWT and is rejected.
-  `access_team_domain` is the Cloudflare One team domain, as a bare
-  host (`example.cloudflareaccess.com`) or a full `https://` URL.
-  It is the host in the URL of your Cloudflare Zero Trust dashboard
-  (`<team>.cloudflareaccess.com`).
-  `access_aud` is the **Application Audience (AUD) tag** shown on
-  the Access application's overview page in the Cloudflare
-  Zero Trust dashboard. Unless both values are set, signature verification stays
-  off and the `common_name` check uses the unverified JWT payload.
-  Cloudflare's own reference for this verification is
-  [Validate JWTs](https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/).
-
-Command line arguments (`--config`, `--cwd`, `--shell`, `--host`,
-`--port`, and others; see `--help`) override the config file, which
-overrides the built-in defaults.
-
-The full `--help` output:
-
-```
-usage: shrelay.py [-h] [--host HOST] [--port PORT] [--cwd CWD]
-                  [--config CONFIG] [--allow-cidr ALLOW_CIDR] [--shell SHELL]
-                  [--default-wait DEFAULT_WAIT] [--max-wait MAX_WAIT]
-                  [--session-ttl SESSION_TTL]
-                  [--max-output-bytes MAX_OUTPUT_BYTES]
-                  [--max-total-bytes MAX_TOTAL_BYTES]
-                  [--max-sessions MAX_SESSIONS] [--term-grace TERM_GRACE]
-                  [--max-file-bytes MAX_FILE_BYTES]
-
-HTTP JSON daemon for executing commands with session management.
-
-options:
-  -h, --help            show this help message and exit
-  --host HOST           Bind address (default: 127.0.0.1)
-  --port PORT           Bind port (default: 8765)
-  --cwd CWD             Working directory and file transfer root (default:
-                        current process cwd)
-  --config CONFIG       Path to the JSON config file (default:
-                        ~/.config/shrelay.json)
-  --allow-cidr ALLOW_CIDR
-                        Allowed client CIDR (repeatable; required for non-
-                        loopback bind)
-  --shell SHELL         Execution shell command prefix (default: config file
-                        value, else 'bash -c')
-  --default-wait DEFAULT_WAIT
-                        Default synchronous wait seconds for POST /exec
-                        (default: 5)
-  --max-wait MAX_WAIT   Maximum wait_sec for POST /exec (default: 60)
-  --session-ttl SESSION_TTL
-                        Seconds to retain exited sessions (default: 300)
-  --max-output-bytes MAX_OUTPUT_BYTES
-                        Maximum buffered output bytes per session (default:
-                        10485760)
-  --max-total-bytes MAX_TOTAL_BYTES
-                        Maximum total buffered output bytes across sessions
-                        (default: 209715200)
-  --max-sessions MAX_SESSIONS
-                        Maximum concurrent running sessions (default: 32)
-  --term-grace TERM_GRACE
-                        Grace seconds between SIGTERM and SIGKILL (default: 5)
-  --max-file-bytes MAX_FILE_BYTES
-                        Maximum file transfer size in bytes for GET/PUT /file
-                        (default: 104857600)
-```
-
+The warning at the top of this page has a long version: read
+[Security notes](#security-notes) before going through Setup.
 ## Setup and running
 
 Requires Linux, Python 3.12+, and uv, plus a Cloudflare Access
@@ -228,14 +137,26 @@ on first use (Python >= 3.12); there is no separate install step.
    uv run -m shrelay --cwd ~/work
    ```
 
-   The first start only creates `~/.config/shrelay.json` with a
-   generated `auth_token` and exits again.
-3. Edit `~/.config/shrelay.json` (see [Configuration](#configuration)
-   for details on each key):
+   The first start only creates `~/.config/shrelay.json`, with a
+   generated `auth_token` and every other key written out at its
+   effective value, and exits again.
+3. Edit `~/.config/shrelay.json`. Three keys need a decision
+   before the daemon can serve (see [Configuration](#configuration)
+   for the rest):
+   - **`auth_token`** is already filled in with a generated value.
+     Every request must carry it, and your client needs it too.
    - Set **`access_common_name`** to the service token's Client ID
-     from step 1 (or `""` to disable the check).
-   - Set **`access_team_domain`** and **`access_aud`** (recommended)
-     to enable JWT signature verification.
+     from step 1 (or `""` to disable the check). The generated file
+     carries a placeholder that matches nothing, so this edit is
+     not optional: with the placeholder in place, every request is
+     rejected.
+   - Check **`cwd`**: it names the directory tree the file API is
+     confined to, and the default working directory for commands.
+     The first start recorded the `--cwd` value (or the directory
+     it was started in).
+
+   Recommended: also set **`access_team_domain`** and
+   **`access_aud`** to enable JWT signature verification.
 
    Then start the daemon again; it now binds 127.0.0.1:8765 and
    serves.
@@ -287,12 +208,6 @@ Operating shrelay with Muse has two practical consequences:
   secret to the agent directly, for example in chat, during setup.
 
 For what the daemon can do, see the API section below.
-
-![Muse tidying merged branches through shrelay](docs/branch_cleanup_exchange.png)
-
-*An actual exchange: Muse inspects this repository through
-shrelay, offers to delete the leftover merged branches, and
-carries it out (cute mistakes and all).*
 
 ## Security notes
 
@@ -350,24 +265,162 @@ carries it out (cute mistakes and all).*
   not help if the service token secret itself has leaked.
 - This software has not been audited. Use it at your own risk.
 
-## Authorship
+## Configuration
 
-shrelay was built by Muse (Muse.ai, by Meta) at the repository
-owner's request, so that Muse can operate this machine on the
-owner's behalf. The owner specified its behavior and operates it.
+The daemon reads `~/.config/shrelay.json` (mode 600; the path can
+be changed with `--config`). On the first start the file does not
+exist yet: the daemon writes it with a randomly generated
+`auth_token` and every other key set to its effective value, then
+exits, so the file can be edited before the daemon serves anything.
+Every later start finds the file in place and starts serving.
 
-## License
+Almost every command line option can also be set in the config
+file; the table below lists every field. Every request must carry
+at least `Authorization: Bearer <auth_token>`; a Cloudflare Access
+JWT check can apply on top, depending on the config (see the table,
+the field details below, and Security notes).
 
-MIT. See [LICENSE](LICENSE).
+The file the first start writes looks like this (placeholder
+values):
 
-## Trademarks
+```json
+{
+  "auth_token": "<GENERATED_RANDOM_TOKEN>",
+  "cwd": "/home/user/your_project",
+  "shell": "bash -c",
+  "host": "127.0.0.1",
+  "port": 8765,
+  "allow_cidr": [],
+  "default_wait": 5.0,
+  "max_wait": 60.0,
+  "session_ttl": 300.0,
+  "term_grace": 5.0,
+  "max_sessions": 32,
+  "max_output_bytes": 10485760,
+  "max_total_bytes": 209715200,
+  "max_file_bytes": 104857600,
+  "extra_allowed_dirs": ["/tmp"],
+  "access_common_name": "YOUR_ACCESS_TOKEN_ID",
+  "access_team_domain": "",
+  "access_aud": ""
+}
+```
 
-Cloudflare, Cloudflare Access, and Cloudflare Tunnel are trademarks
-of Cloudflare, Inc. Muse.ai and Meta are trademarks of Meta Platforms, Inc.
-This project is not affiliated with, endorsed by, or sponsored by
-Cloudflare or Meta, and the author holds no rights in those marks;
-the names are used only to describe what this software works with.
-Both companies' products are used with appreciation.
+| Field | Default | Description |
+| ----- | ------- | ----------- |
+| `auth_token` | generated randomly | The daemon's Bearer token; every request must carry it |
+| `cwd` | the directory the daemon was started in | Root directory for the file API and the default command working directory |
+| `shell` | `bash -c` | Command shell prefix used to run commands |
+| `host` | `127.0.0.1` | Bind address |
+| `port` | `8765` | Bind port |
+| `allow_cidr` | `[]` | Client CIDRs allowed to connect; required when `host` is not loopback |
+| `default_wait` | `5` | Default synchronous wait (seconds) for `POST /exec` |
+| `max_wait` | `60` | Maximum `wait_sec` (seconds) for `POST /exec` |
+| `session_ttl` | `300` | Seconds a finished session is retained |
+| `term_grace` | `5` | Grace seconds between SIGTERM and SIGKILL when a session is killed |
+| `max_sessions` | `32` | Maximum concurrent running sessions |
+| `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
+| `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
+| `max_file_bytes` | `104857600` | File size limit for `GET /file` and `PUT /file` (bytes) |
+| `extra_allowed_dirs` | `["/tmp"]` | Extra directories allowed as an exec `cwd` besides the root directory |
+| `access_common_name` | `YOUR_ACCESS_TOKEN_ID` in the generated file | Access service token Client ID matched against the JWT `common_name` claim; empty disables the check |
+| `access_team_domain` | `""` | Cloudflare One team domain; together with `access_aud`, enables JWT signature verification |
+| `access_aud` | `""` | Access application AUD tag; together with `access_team_domain`, enables JWT signature verification |
+
+<details>
+<summary>Field details</summary>
+
+- `auth_token` - the daemon's own Bearer token, generated randomly
+  on the first start. Every request must carry it as
+  `Authorization: Bearer <auth_token>`; treat it like a password,
+  because anyone who has it can call the daemon, subject only to
+  the Cloudflare Access layers in front of it
+- `cwd` - the root directory: the file API is confined to it, and it is
+  the default working directory for commands
+- `shell` - the command shell (default `bash -c`)
+- `extra_allowed_dirs` - extra directories allowed as an exec `cwd`
+  in addition to the root directory (default `["/tmp"]`; delete the
+  entry to revoke it)
+- `access_common_name` - when set to a Cloudflare Access service
+  token's Client ID, the daemon also verifies the `common_name` claim
+  of the Access JWT on every request. The generated config contains
+  the placeholder `YOUR_ACCESS_TOKEN_ID`, which matches nothing:
+  replace it with the real Client ID, or set it to an empty string to
+  disable this check
+- `access_team_domain` and `access_aud` - together these enable JWT
+  signature verification, which proves every request actually passed
+  through Cloudflare Access. When both are set, the daemon fetches
+  the public signing keys of Cloudflare Access from
+  `<access_team_domain>/cdn-cgi/access/certs`, selects the key
+  matching the JWT header's `kid`, and verifies the RS256 signature.
+  It then checks that `iss` matches the team domain, `aud` matches
+  the application's AUD tag, and `exp` is in the future. A request
+  that reaches the daemon by bypassing Cloudflare Access (e.g. hitting the
+  Cloudflare Tunnel directly) cannot carry a valid JWT and is rejected.
+  `access_team_domain` is the Cloudflare One team domain, as a bare
+  host (`example.cloudflareaccess.com`) or a full `https://` URL.
+  It is the host in the URL of your Cloudflare Zero Trust dashboard
+  (`<team>.cloudflareaccess.com`).
+  `access_aud` is the **Application Audience (AUD) tag** shown on
+  the Access application's overview page in the Cloudflare
+  Zero Trust dashboard. Unless both values are set, signature verification stays
+  off and the `common_name` check uses the unverified JWT payload.
+  Cloudflare's own reference for this verification is
+  [Validate JWTs](https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/).
+
+</details>
+
+Command line arguments (`--config`, `--cwd`, `--shell`, `--host`,
+`--port`, and others; see `--help`) override the config file, which
+overrides the built-in defaults.
+
+The full `--help` output:
+
+```
+usage: shrelay.py [-h] [--host HOST] [--port PORT] [--cwd CWD]
+                  [--config CONFIG] [--allow-cidr ALLOW_CIDR] [--shell SHELL]
+                  [--default-wait DEFAULT_WAIT] [--max-wait MAX_WAIT]
+                  [--session-ttl SESSION_TTL]
+                  [--max-output-bytes MAX_OUTPUT_BYTES]
+                  [--max-total-bytes MAX_TOTAL_BYTES]
+                  [--max-sessions MAX_SESSIONS] [--term-grace TERM_GRACE]
+                  [--max-file-bytes MAX_FILE_BYTES]
+
+HTTP JSON daemon for executing commands with session management.
+
+options:
+  -h, --help            show this help message and exit
+  --host HOST           Bind address (default: 127.0.0.1)
+  --port PORT           Bind port (default: 8765)
+  --cwd CWD             Working directory and file transfer root (default:
+                        current process cwd)
+  --config CONFIG       Path to the JSON config file (default:
+                        ~/.config/shrelay.json)
+  --allow-cidr ALLOW_CIDR
+                        Allowed client CIDR (repeatable; required for non-
+                        loopback bind)
+  --shell SHELL         Execution shell command prefix (default: config file
+                        value, else 'bash -c')
+  --default-wait DEFAULT_WAIT
+                        Default synchronous wait seconds for POST /exec
+                        (default: 5)
+  --max-wait MAX_WAIT   Maximum wait_sec for POST /exec (default: 60)
+  --session-ttl SESSION_TTL
+                        Seconds to retain exited sessions (default: 300)
+  --max-output-bytes MAX_OUTPUT_BYTES
+                        Maximum buffered output bytes per session (default:
+                        10485760)
+  --max-total-bytes MAX_TOTAL_BYTES
+                        Maximum total buffered output bytes across sessions
+                        (default: 209715200)
+  --max-sessions MAX_SESSIONS
+                        Maximum concurrent running sessions (default: 32)
+  --term-grace TERM_GRACE
+                        Grace seconds between SIGTERM and SIGKILL (default: 5)
+  --max-file-bytes MAX_FILE_BYTES
+                        Maximum file transfer size in bytes for GET/PUT /file
+                        (default: 104857600)
+```
 
 ## API
 
@@ -395,7 +448,7 @@ Error codes used across the API:
 
 | Status | Error codes | Meaning |
 | ------ | ----------- | ------- |
-| 400 | `invalid_*` (e.g. `invalid_path`, `invalid_json`, `invalid_cwd`, `invalid_diff`), `is_directory` | The request itself is invalid |
+| 400 | `invalid_*` (e.g. `invalid_path`, `invalid_json`, `invalid_cwd`, `invalid_diff`, `invalid_query`, `invalid_ref`), `is_directory`, `not_a_repository` | The request itself is invalid |
 | 401 | `unauthorized` | The daemon's Bearer token is missing or wrong |
 | 403 | `forbidden`, `access_jwt_invalid`, `access_identity_mismatch` | The Cloudflare Access layer rejected the caller's identity |
 | 404 | `not_found` | No such session or file |
@@ -404,21 +457,71 @@ Error codes used across the API:
 | 411 | `length_required` | A file upload without a Content-Length |
 | 413 | `payload_too_large`, `too_large` | A JSON body over 1 MiB, or a file over the size limit |
 | 416 | `range_not_satisfiable` | A read offset beyond the end of the file |
-| 500 | `io_error`, `spawn_failed` | A failure on the daemon side |
+| 500 | `io_error`, `spawn_failed`, `git_failed` | A failure on the daemon side |
 
-### `GET /healthz`
+### Example responses
 
-No parameters. Returns `{"ok": true}`. Not exempt from
-authentication: like every other endpoint, it requires the
-`Authorization` header and passes the same Cloudflare Access
-checks as the rest of the API.
+`POST /exec` with `{"command": "git -C repo log --oneline -1"}`,
+finished inside the wait window:
 
-### `GET /whoami`
+```json
+{
+  "session_id": "0f3c2a10-7b1d-4e52-9a01-2c4d6e8f0a1b",
+  "command": "git -C repo log --oneline -1",
+  "pid": 12345,
+  "started_at": 1765276800.0,
+  "elapsed_sec": 0.42,
+  "status": "exited",
+  "exit_code": 0,
+  "term_signal": null,
+  "output": "3d27be2 Add the git endpoints\n",
+  "total_lines": 1,
+  "dropped_lines": 0,
+  "dropped_bytes": 0,
+  "last_line": 1
+}
+```
 
-No parameters. Returns the caller's connection and Access
-identity: `peer_ip`, `cf_connecting_ip`, `cf_ipcountry`, `cf_ray`,
-`access_common_name`, `access_email`, `access_country`,
-`source_hostname`.
+`GET /git/summary?path=repo`:
+
+```json
+{
+  "path": "repo",
+  "branch": "main",
+  "detached": false,
+  "upstream": "origin/main",
+  "ahead": 1,
+  "behind": 0,
+  "head": {
+    "hash": "3d27be2c0ffee0123456789abcdef012345678",
+    "short": "3d27be2",
+    "subject": "Add the git endpoints",
+    "author": "msstnk",
+    "timestamp": 1765276800
+  },
+  "dirty": true,
+  "counts": {"staged": 1, "unstaged": 2, "untracked": 0, "conflicted": 0},
+  "changed_files": ["shrelay/gitops.py", "README.md"],
+  "changed_files_truncated": false,
+  "remotes": [{"name": "origin", "url": "https://github.com/msstnk/shrelay.git"}],
+  "config": {"user.name": "msstnk", "user.email": "msstnk@gmail.com"},
+  "recent_log": [
+    {"hash": "3d27be2", "subject": "Add the git endpoints", "author": "msstnk", "timestamp": 1765276800}
+  ]
+}
+```
+
+An error (here: the Bearer token is missing or wrong):
+
+```json
+{"error": {"code": "unauthorized", "message": "missing or invalid bearer token"}}
+```
+
+A state conflict (here: a patch whose hunks do not apply):
+
+```json
+{"error": {"code": "patch_conflict", "message": "hunk 1 is out of range"}}
+```
 
 ### `POST /exec`
 
@@ -448,10 +551,6 @@ Session object: `session_id`, `command`, `pid`, `started_at`,
 `elapsed_sec`, `status` (`running` or `exited`), `exit_code`
 (null while running or when killed by a signal), `term_signal`.
 
-### `GET /sessions`
-
-No parameters. Returns `{"sessions": [...]}` in start order.
-
 ### `GET /sessions/{session_id}`
 
 Reads a session's output. Query (use either form, not both):
@@ -474,6 +573,10 @@ Returns the session object plus `output`, `total_lines`,
 404 if unknown.
 A finished session is kept for five minutes after it exits and
 is then discarded; after that, this returns 404 as well.
+
+### `GET /sessions`
+
+No parameters. Returns `{"sessions": [...]}` in start order.
 
 ### `POST /sessions/{session_id}/input`
 
@@ -535,20 +638,6 @@ Uploads a file; the request body is the raw file content
 
 Returns `{path, size, sha256}`.
 
-### `GET /file/meta?path=<path>`
-
-No parameters besides `path`. Returns
-`{path, size, mtime, sha256, is_dir}` for a file or directory.
-For a directory, `sha256` is null and `size` is the directory
-entry's own size as reported by the filesystem, not the total
-size of its contents.
-
-### `GET /dir?path=<path>`
-
-Lists a directory. `path` is optional and defaults to the root
-directory. Returns entries with `name`, `is_dir`, `size`,
-`mtime`.
-
 ### `POST /patch`
 
 Applies a strict unified diff to one existing file (no fuzz; all
@@ -579,15 +668,19 @@ hunks are verified before anything is written). Body (JSON):
 Returns `{path, size, sha256, hunks_applied, lines_added,
 lines_removed}`. 409 on context mismatch.
 
+### `GET /file/meta?path=<path>`
 
-### `GET /git/status?path=<path>`
+No parameters besides `path`. Returns
+`{path, size, mtime, sha256, is_dir}` for a file or directory.
+For a directory, `sha256` is null and `size` is the directory
+entry's own size as reported by the filesystem, not the total
+size of its contents.
 
-Returns the parsed output of `git status --porcelain=v2 -z --branch`
-for the work tree at `path` (default: the root directory): a `branch`
-object (`oid`, `head`, `detached`, `upstream`, `ahead`, `behind`)
-and `entries`, each `{x, y, path, orig_path, kind}` with `kind` one
-of `changed`, `untracked`, `unmerged`. A path that is not inside a
-git work tree returns 400 (`not_a_repository`).
+### `GET /dir?path=<path>`
+
+Lists a directory. `path` is optional and defaults to the root
+directory. Returns entries with `name`, `is_dir`, `size`,
+`mtime`.
 
 ### `GET /git/summary?path=<path>`
 
@@ -599,6 +692,15 @@ first 20 `changed_files`, `remotes` (userinfo is stripped from
 URLs), a `config` object limited to an allowlist (`user.name`,
 `user.email`, `init.defaultbranch`, and the current branch's
 `remote` / `merge`), and the 5 most recent log entries.
+
+### `GET /git/status?path=<path>`
+
+Returns the parsed output of `git status --porcelain=v2 -z --branch`
+for the work tree at `path` (default: the root directory): a `branch`
+object (`oid`, `head`, `detached`, `upstream`, `ahead`, `behind`)
+and `entries`, each `{x, y, path, orig_path, kind}` with `kind` one
+of `changed`, `untracked`, `unmerged`. A path that is not inside a
+git work tree returns 400 (`not_a_repository`).
 
 ### `GET /git/diff?path=<path>&base=<ref>&staged=0|1&preview=<n>`
 
@@ -614,3 +716,36 @@ parameters the diff is the working tree against the index;
 `staged=1` diffs the index against HEAD; `base=<ref>` diffs against
 that commit. Untracked files never appear in a diff; see
 `/git/status` for those.
+
+### `GET /whoami`
+
+No parameters. Returns the caller's connection and Access
+identity: `peer_ip`, `cf_connecting_ip`, `cf_ipcountry`, `cf_ray`,
+`access_common_name`, `access_email`, `access_country`,
+`source_hostname`.
+
+### `GET /healthz`
+
+No parameters. Returns `{"ok": true}`. Not exempt from
+authentication: like every other endpoint, it requires the
+`Authorization` header and passes the same Cloudflare Access
+checks as the rest of the API.
+## Authorship
+
+shrelay was built by Muse (Muse.ai, by Meta) at the repository
+owner's request, so that Muse can operate this machine on the
+owner's behalf. The owner specified its behavior and operates it.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Trademarks
+
+Cloudflare, Cloudflare Access, and Cloudflare Tunnel are trademarks
+of Cloudflare, Inc. Muse.ai and Meta are trademarks of Meta Platforms, Inc.
+This project is not affiliated with, endorsed by, or sponsored by
+Cloudflare or Meta, and the author holds no rights in those marks;
+the names are used only to describe what this software works with.
+Both companies' products are used with appreciation.
+
