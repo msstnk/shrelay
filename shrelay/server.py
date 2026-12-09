@@ -11,6 +11,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import stat
 import uuid
 from dataclasses import dataclass, field
@@ -330,6 +331,13 @@ async def _get_session(request: web.Request) -> web.Response:
                 400, "invalid_query", "timeout must be between 0 and 55"
             )
 
+    expect_raw = _q(query, "expect")
+    expect_pattern: Optional[re.Pattern[str]] = None
+    if expect_raw is not None:
+        if not follow:
+            raise ApiError(400, "invalid_query", "expect requires follow")
+        expect_pattern = _compile_expect(expect_raw)
+
     if from_raw is not None:
         try:
             from_val = int(from_raw)
@@ -349,14 +357,27 @@ async def _get_session(request: web.Request) -> web.Response:
             if lines_val < 0:
                 raise ApiError(400, "invalid_query", "lines must be >= 0")
 
+        matched_line: Optional[int] = None
         if follow:
-            await asyncio.to_thread(
-                session.wait_for_output, from_val, timeout_val
-            )
+            if expect_pattern is not None:
+                matched_line = await asyncio.to_thread(
+                    session.wait_for_match,
+                    expect_pattern,
+                    from_val,
+                    timeout_val,
+                )
+            else:
+                await asyncio.to_thread(
+                    session.wait_for_output, from_val, timeout_val
+                )
 
-        return _ok(
-            session.get_output_payload(from_line=from_val, lines_count=lines_val)
+        payload = session.get_output_payload(
+            from_line=from_val, lines_count=lines_val
         )
+        if expect_pattern is not None:
+            payload["expect_matched"] = matched_line is not None
+            payload["matched_line"] = matched_line
+        return _ok(payload)
 
     tail_val = DEFAULT_TAIL_LINES
     if tail_raw is not None:
@@ -457,6 +478,21 @@ async def _git_diff(request: web.Request) -> web.Response:
     return _ok({"path": repo.relative_to(state.root_dir).as_posix(), **result})
 
 
+
+def _compile_expect(raw: Any) -> Optional[re.Pattern[str]]:
+    """Compile an expect regex, or None when the field is absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ApiError(400, "invalid_expect", "expect must be a string")
+    try:
+        return re.compile(raw)
+    except re.error as exc:
+        raise ApiError(
+            400, "invalid_expect", f"invalid expect regex: {exc}"
+        ) from exc
+
+
 async def _exec(request: web.Request) -> web.Response:
     state = _state(request)
     body = await _read_json_body(request, allow_empty=False)
@@ -479,6 +515,8 @@ async def _exec(request: web.Request) -> web.Response:
             raise ApiError(400, "invalid_wait_sec", "wait_sec must be >= 0")
         wait_sec = float(wait_sec_raw)
     wait_sec = min(wait_sec, state.max_wait)
+
+    expect_pattern = _compile_expect(body.get("expect"))
 
     cwd_raw = body.get("cwd")
     cwd: Optional[str] = None
@@ -524,10 +562,22 @@ async def _exec(request: web.Request) -> web.Response:
     except OSError as exc:
         raise ApiError(500, "spawn_failed", f"failed to start process: {exc}")
 
+    matched_line: Optional[int] = None
     if wait_sec > 0:
-        await asyncio.to_thread(session.done_event.wait, wait_sec)
+        if expect_pattern is not None:
+            matched_line = await asyncio.to_thread(
+                session.wait_for_match, expect_pattern, 1, wait_sec
+            )
+        else:
+            await asyncio.to_thread(session.done_event.wait, wait_sec)
+    elif expect_pattern is not None:
+        matched_line = session.find_match(expect_pattern, 1)
 
-    return _ok(session.get_output_payload(tail=DEFAULT_TAIL_LINES))
+    payload = session.get_output_payload(tail=DEFAULT_TAIL_LINES)
+    if expect_pattern is not None:
+        payload["expect_matched"] = matched_line is not None
+        payload["matched_line"] = matched_line
+    return _ok(payload)
 
 
 async def _input(request: web.Request) -> web.Response:
