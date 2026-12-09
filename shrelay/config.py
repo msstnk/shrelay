@@ -29,6 +29,7 @@ DEFAULT_MAX_WAIT_SEC = 60.0
 DEFAULT_SESSION_TTL_SEC = 300.0
 DEFAULT_TERM_GRACE_SEC = 5.0
 DEFAULT_MAX_SESSIONS = 32
+DEFAULT_MAX_CONCURRENT_WAITS = 16
 DEFAULT_MAX_OUTPUT_BYTES = 10485760
 DEFAULT_MAX_TOTAL_BYTES = 209715200
 
@@ -235,6 +236,12 @@ def parse_and_validate_args(
         help="Maximum concurrent running sessions (default: 32)",
     )
     parser.add_argument(
+        "--max-concurrent-waits",
+        type=int,
+        default=16,
+        help="Maximum concurrent session waits (default: 16)",
+    )
+    parser.add_argument(
         "--term-grace",
         type=float,
         default=5.0,
@@ -259,6 +266,7 @@ def parse_and_validate_args(
         session_ttl=None,
         term_grace=None,
         max_sessions=None,
+        max_concurrent_waits=None,
         max_output_bytes=None,
         max_total_bytes=None,
         max_file_bytes=None,
@@ -369,6 +377,14 @@ def parse_and_validate_args(
         cfg_max_sessions = _cfg_int(config, config_path, "max_sessions")
         if args.max_sessions is None and cfg_max_sessions is not None:
             args.max_sessions = cfg_max_sessions
+        cfg_max_concurrent_waits = _cfg_int(
+            config, config_path, "max_concurrent_waits"
+        )
+        if (
+            args.max_concurrent_waits is None
+            and cfg_max_concurrent_waits is not None
+        ):
+            args.max_concurrent_waits = cfg_max_concurrent_waits
         cfg_max_output = _cfg_int(config, config_path, "max_output_bytes")
         if args.max_output_bytes is None and cfg_max_output is not None:
             args.max_output_bytes = cfg_max_output
@@ -397,6 +413,8 @@ def parse_and_validate_args(
         args.term_grace = DEFAULT_TERM_GRACE_SEC
     if args.max_sessions is None:
         args.max_sessions = DEFAULT_MAX_SESSIONS
+    if args.max_concurrent_waits is None:
+        args.max_concurrent_waits = DEFAULT_MAX_CONCURRENT_WAITS
     if args.max_output_bytes is None:
         args.max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES
     if args.max_total_bytes is None:
@@ -433,11 +451,12 @@ def parse_and_validate_args(
         args.max_output_bytes <= 0
         or args.max_total_bytes <= 0
         or args.max_sessions <= 0
+        or args.max_concurrent_waits <= 0
         or args.max_file_bytes <= 0
     ):
         sys.stderr.write(
             "error: --max-output-bytes, --max-total-bytes, --max-sessions, "
-            "and --max-file-bytes must be > 0\n"
+            "--max-concurrent-waits and --max-file-bytes must be > 0\n"
         )
         sys.exit(2)
 
@@ -491,6 +510,7 @@ def parse_and_validate_args(
                 "session_ttl": args.session_ttl,
                 "term_grace": args.term_grace,
                 "max_sessions": args.max_sessions,
+                "max_concurrent_waits": args.max_concurrent_waits,
                 "max_output_bytes": args.max_output_bytes,
                 "max_total_bytes": args.max_total_bytes,
                 "max_file_bytes": args.max_file_bytes,

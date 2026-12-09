@@ -303,6 +303,7 @@ values):
   "session_ttl": 300.0,
   "term_grace": 5.0,
   "max_sessions": 32,
+  "max_concurrent_waits": 16,
   "max_output_bytes": 10485760,
   "max_total_bytes": 209715200,
   "max_file_bytes": 104857600,
@@ -326,6 +327,7 @@ values):
 | `session_ttl` | `300` | Seconds a finished session is retained |
 | `term_grace` | `5` | Grace seconds between SIGTERM and SIGKILL when a session is killed |
 | `max_sessions` | `32` | Maximum concurrent running sessions |
+| `max_concurrent_waits` | `16` | Maximum concurrent session waits; further waits are rejected with 429 |
 | `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
 | `max_file_bytes` | `104857600` | File size limit for `GET /file`, `GET /file/meta`, `PUT /file` and `POST /patch` (bytes) |
@@ -392,8 +394,9 @@ usage: shrelay.py [-h] [--host HOST] [--port PORT] [--cwd CWD]
                   [--session-ttl SESSION_TTL]
                   [--max-output-bytes MAX_OUTPUT_BYTES]
                   [--max-total-bytes MAX_TOTAL_BYTES]
-                  [--max-sessions MAX_SESSIONS] [--term-grace TERM_GRACE]
-                  [--max-file-bytes MAX_FILE_BYTES]
+                  [--max-sessions MAX_SESSIONS]
+                  [--max-concurrent-waits MAX_CONCURRENT_WAITS]
+                  [--term-grace TERM_GRACE] [--max-file-bytes MAX_FILE_BYTES]
 
 HTTP JSON daemon for executing commands with session management.
 
@@ -424,6 +427,8 @@ options:
                         (default: 209715200)
   --max-sessions MAX_SESSIONS
                         Maximum concurrent running sessions (default: 32)
+  --max-concurrent-waits MAX_CONCURRENT_WAITS
+                        Maximum concurrent session waits (default: 16)
   --term-grace TERM_GRACE
                         Grace seconds between SIGTERM and SIGKILL (default: 5)
   --max-file-bytes MAX_FILE_BYTES
@@ -471,7 +476,7 @@ Error codes used across the API:
 | 411 | `length_required` | A file upload without a Content-Length |
 | 413 | `payload_too_large`, `too_large` | A JSON body over 1 MiB, or a file over the size limit |
 | 416 | `range_not_satisfiable` | A read offset beyond the end of the file |
-| 429 | `too_many_sessions` | The maximum number of concurrently running sessions was reached |
+| 429 | `too_many_sessions`, `too_many_waits` | The maximum number of concurrently running sessions, or of concurrent session waits, was reached |
 | 500 | `io_error`, `spawn_failed`, `git_failed` | A failure on the daemon side |
 
 ### Example responses
@@ -561,6 +566,13 @@ Body (JSON):
   line, over the lines still in the buffer; only the first 64 KiB
   of each line is searched. An invalid regex, or one longer than
   512 characters, is 400 (`invalid_expect`).
+
+Waits (the exec wait above and the follow/expect long-polls on
+`GET /sessions/{id}`) run on a dedicated thread pool, separate
+from the file, git and session-control operations: at most
+`max_concurrent_waits` waits (default 16) run concurrently, and
+a wait beyond that is rejected with 429 (`too_many_waits`)
+instead of queueing.
 
 Returns the session object plus `output` (last 80 lines),
 `total_lines`, `first_line`, `dropped_lines`, `dropped_bytes`.

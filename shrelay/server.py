@@ -15,9 +15,10 @@ import os
 import re
 import stat
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from aiohttp import web
 from aiohttp.web_exceptions import HTTPException
@@ -89,10 +90,42 @@ class DaemonState:
     access_common_name: str
     access_verifier: Optional[AccessJwtVerifier] = None
     path_locks: PathLockManager = field(default_factory=PathLockManager)
+    max_concurrent_waits: int = 16
+    wait_executor: ThreadPoolExecutor = field(init=False)
+    active_waits: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        self.wait_executor = ThreadPoolExecutor(
+            max_workers=max(1, self.max_concurrent_waits),
+            thread_name_prefix="shrelay-wait",
+        )
 
 
 def _state(request: web.Request) -> DaemonState:
     return request.app["state"]
+
+
+async def _wait_in_pool(
+    state: DaemonState, func: Callable[..., Any], *args: Any
+) -> Any:
+    """Run a blocking session wait on the dedicated wait executor.
+
+    Session waits (exec waits and follow/expect long-polls) run on
+    their own executor so they cannot starve the default executor
+    used by file, git and session-control operations. At most
+    max_concurrent_waits waits run at once; a wait request beyond
+    that is rejected with 429 instead of queueing.
+    """
+    if state.active_waits >= state.max_concurrent_waits:
+        raise ApiError(
+            429, "too_many_waits", "maximum concurrent waits reached"
+        )
+    state.active_waits += 1
+    try:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(state.wait_executor, func, *args)
+    finally:
+        state.active_waits -= 1
 
 
 def _client_info(request: web.Request) -> dict[str, Any]:
@@ -392,15 +425,16 @@ async def _get_session(request: web.Request) -> web.Response:
         matched_line: Optional[int] = None
         if follow:
             if expect_pattern is not None:
-                matched_line = await asyncio.to_thread(
+                matched_line = await _wait_in_pool(
+                    state,
                     session.wait_for_match,
                     expect_pattern,
                     from_val,
                     timeout_val,
                 )
             else:
-                await asyncio.to_thread(
-                    session.wait_for_output, from_val, timeout_val
+                await _wait_in_pool(
+                    state, session.wait_for_output, from_val, timeout_val
                 )
 
         payload = session.get_output_payload(
@@ -606,6 +640,12 @@ async def _exec(request: web.Request) -> web.Response:
                 )
         env = env_raw
 
+    if wait_sec > 0 or expect_pattern is not None:
+        if state.active_waits >= state.max_concurrent_waits:
+            raise ApiError(
+                429, "too_many_waits", "maximum concurrent waits reached"
+            )
+
     try:
         session = state.manager.create_session(command=command, cwd=cwd, env=env)
     except OverflowError:
@@ -624,14 +664,14 @@ async def _exec(request: web.Request) -> web.Response:
     matched_line: Optional[int] = None
     if wait_sec > 0:
         if expect_pattern is not None:
-            matched_line = await asyncio.to_thread(
-                session.wait_for_match, expect_pattern, 1, wait_sec
+            matched_line = await _wait_in_pool(
+                state, session.wait_for_match, expect_pattern, 1, wait_sec
             )
         else:
-            await asyncio.to_thread(session.done_event.wait, wait_sec)
+            await _wait_in_pool(state, session.done_event.wait, wait_sec)
     elif expect_pattern is not None:
-        matched_line = await asyncio.to_thread(
-            session.find_match, expect_pattern, 1
+        matched_line = await _wait_in_pool(
+            state, session.find_match, expect_pattern, 1
         )
 
     payload = session.get_output_payload(tail=DEFAULT_TAIL_LINES)
@@ -1400,6 +1440,7 @@ def create_app(
     access_common_name: str,
     access_team_domain: str = "",
     access_aud: str = "",
+    max_concurrent_waits: int = 16,
 ) -> web.Application:
     app = web.Application(
         middlewares=[error_middleware, auth_middleware],
@@ -1420,7 +1461,13 @@ def create_app(
             if access_team_domain and access_aud
             else None
         ),
+        max_concurrent_waits=max_concurrent_waits,
     )
+
+    async def _close_wait_executor(_app: web.Application) -> None:
+        app["state"].wait_executor.shutdown(wait=False)
+
+    app.on_cleanup.append(_close_wait_executor)
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/whoami", _whoami)
     app.router.add_get("/sessions", _list_sessions)

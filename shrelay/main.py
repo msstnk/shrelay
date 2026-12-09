@@ -51,6 +51,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         access_common_name=args.access_common_name,
         access_team_domain=args.access_team_domain,
         access_aud=args.access_aud,
+        max_concurrent_waits=args.max_concurrent_waits,
     )
 
     if not openat2_available():
