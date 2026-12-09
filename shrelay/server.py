@@ -15,9 +15,10 @@ import os
 import re
 import stat
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from aiohttp import web
 from aiohttp.web_exceptions import HTTPException
@@ -89,10 +90,42 @@ class DaemonState:
     access_common_name: str
     access_verifier: Optional[AccessJwtVerifier] = None
     path_locks: PathLockManager = field(default_factory=PathLockManager)
+    max_concurrent_waits: int = 16
+    wait_executor: ThreadPoolExecutor = field(init=False)
+    active_waits: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        self.wait_executor = ThreadPoolExecutor(
+            max_workers=max(1, self.max_concurrent_waits),
+            thread_name_prefix="shrelay-wait",
+        )
 
 
 def _state(request: web.Request) -> DaemonState:
     return request.app["state"]
+
+
+async def _wait_in_pool(
+    state: DaemonState, func: Callable[..., Any], *args: Any
+) -> Any:
+    """Run a blocking session wait on the dedicated wait executor.
+
+    Session waits (exec waits and follow/expect long-polls) run on
+    their own executor so they cannot starve the default executor
+    used by file, git and session-control operations. At most
+    max_concurrent_waits waits run at once; a wait request beyond
+    that is rejected with 429 instead of queueing.
+    """
+    if state.active_waits >= state.max_concurrent_waits:
+        raise ApiError(
+            429, "too_many_waits", "maximum concurrent waits reached"
+        )
+    state.active_waits += 1
+    try:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(state.wait_executor, func, *args)
+    finally:
+        state.active_waits -= 1
 
 
 def _client_info(request: web.Request) -> dict[str, Any]:
@@ -112,9 +145,17 @@ def _client_info(request: web.Request) -> dict[str, Any]:
     }
 
 
+def _sanitize_log_value(value: Any) -> str:
+    """Render a value for a single log line, without CR/LF characters."""
+    return str(value).replace("\r", "").replace("\n", "")
+
+
 def _log_access(request: web.Request) -> None:
     info = _client_info(request)
-    fields = [f"access method={request.method}", f"path={request.path_qs}"]
+    fields = [
+        f"access method={request.method}",
+        f"path={_sanitize_log_value(request.path_qs)}",
+    ]
     for key in (
         "cf_connecting_ip",
         "peer_ip",
@@ -125,7 +166,7 @@ def _log_access(request: web.Request) -> None:
     ):
         value = info.get(key)
         if value:
-            fields.append(f"{key}={value}")
+            fields.append(f"{key}={_sanitize_log_value(value)}")
     log_line(" ".join(fields))
 
 
@@ -273,7 +314,7 @@ async def _read_json_body(
 
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise ApiError(400, "invalid_json", "invalid JSON body")
 
     if not isinstance(parsed, dict):
@@ -384,15 +425,16 @@ async def _get_session(request: web.Request) -> web.Response:
         matched_line: Optional[int] = None
         if follow:
             if expect_pattern is not None:
-                matched_line = await asyncio.to_thread(
+                matched_line = await _wait_in_pool(
+                    state,
                     session.wait_for_match,
                     expect_pattern,
                     from_val,
                     timeout_val,
                 )
             else:
-                await asyncio.to_thread(
-                    session.wait_for_output, from_val, timeout_val
+                await _wait_in_pool(
+                    state, session.wait_for_output, from_val, timeout_val
                 )
 
         payload = session.get_output_payload(
@@ -515,12 +557,21 @@ async def _git_diff(request: web.Request) -> web.Response:
     return _ok({"path": _display_path(state, repo), **result})
 
 
+MAX_EXPECT_PATTERN_LENGTH = 512
+
+
 def _compile_expect(raw: Any) -> Optional[re.Pattern[str]]:
     """Compile an expect regex, or None when the field is absent."""
     if raw is None:
         return None
     if not isinstance(raw, str):
         raise ApiError(400, "invalid_expect", "expect must be a string")
+    if len(raw) > MAX_EXPECT_PATTERN_LENGTH:
+        raise ApiError(
+            400,
+            "invalid_expect",
+            f"expect pattern exceeds {MAX_EXPECT_PATTERN_LENGTH} characters",
+        )
     try:
         return re.compile(raw)
     except re.error as exc:
@@ -589,6 +640,12 @@ async def _exec(request: web.Request) -> web.Response:
                 )
         env = env_raw
 
+    if wait_sec > 0 or expect_pattern is not None:
+        if state.active_waits >= state.max_concurrent_waits:
+            raise ApiError(
+                429, "too_many_waits", "maximum concurrent waits reached"
+            )
+
     try:
         session = state.manager.create_session(command=command, cwd=cwd, env=env)
     except OverflowError:
@@ -599,17 +656,23 @@ async def _exec(request: web.Request) -> web.Response:
         )
     except OSError as exc:
         raise ApiError(500, "spawn_failed", f"failed to start process: {exc}")
+    except ValueError as exc:
+        raise ApiError(
+            400, "invalid_command", f"invalid command or environment: {exc}"
+        )
 
     matched_line: Optional[int] = None
     if wait_sec > 0:
         if expect_pattern is not None:
-            matched_line = await asyncio.to_thread(
-                session.wait_for_match, expect_pattern, 1, wait_sec
+            matched_line = await _wait_in_pool(
+                state, session.wait_for_match, expect_pattern, 1, wait_sec
             )
         else:
-            await asyncio.to_thread(session.done_event.wait, wait_sec)
+            await _wait_in_pool(state, session.done_event.wait, wait_sec)
     elif expect_pattern is not None:
-        matched_line = session.find_match(expect_pattern, 1)
+        matched_line = await _wait_in_pool(
+            state, session.find_match, expect_pattern, 1
+        )
 
     payload = session.get_output_payload(tail=DEFAULT_TAIL_LINES)
     if expect_pattern is not None:
@@ -748,7 +811,7 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
             )
 
         start = offset if offset is not None else 0
-        if size > 0 and start >= size:
+        if start > 0 and start >= size:
             raise ApiError(
                 416, "range_not_satisfiable", "offset exceeds file size"
             )
@@ -817,6 +880,7 @@ async def _get_file_meta(request: web.Request) -> web.Response:
     else:
         with os.fdopen(fd, "rb") as fh:
             hasher = hashlib.sha256()
+            total_read = 0
             try:
                 while True:
                     chunk = await asyncio.to_thread(
@@ -824,6 +888,13 @@ async def _get_file_meta(request: web.Request) -> web.Response:
                     )
                     if not chunk:
                         break
+                    total_read += len(chunk)
+                    if total_read > state.max_file_bytes:
+                        raise ApiError(
+                            413,
+                            "too_large",
+                            f"file size exceeds limit ({state.max_file_bytes} bytes)",
+                        )
                     hasher.update(chunk)
             except OSError as exc:
                 raise ApiError(
@@ -850,16 +921,17 @@ async def _get_file_meta(request: web.Request) -> web.Response:
 
 
 def _list_dir_entries(dir_fd: int) -> list[dict[str, Any]]:
-    """Collect a directory listing from an open directory fd (sync)."""
+    """Collect a directory listing from an open directory fd (sync).
+
+    Entries are stat'ed without following symlinks, so a symlink is
+    reported with the link's own metadata and type.
+    """
     entries: list[dict[str, Any]] = []
     for name in os.listdir(dir_fd):
         try:
-            est = os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
+            est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except OSError:
-            try:
-                est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
-                continue
+            continue
         entries.append(
             {
                 "name": name,
@@ -977,16 +1049,23 @@ async def _put_file(request: web.Request) -> web.Response:
         if target == state.root_dir:
             raise ApiError(400, "is_directory", "target path is a directory")
 
+        # Open the existing file once, through the anchored open, and
+        # take the existence check, the mode and the expected_sha256
+        # verification all from that single fd, so they cannot be
+        # split across two different resolutions of the target path.
         existed = False
         existing_mode: Optional[int] = None
+        existing_fd: Optional[int] = None
         try:
-            st = target.stat()
-            if stat.S_ISDIR(st.st_mode):
-                raise ApiError(
-                    400, "is_directory", "target path is a directory"
-                )
-            existed = True
-            existing_mode = stat.S_IMODE(st.st_mode)
+            existing_fd = await asyncio.to_thread(
+                open_beneath,
+                state.root_dir,
+                raw_path,
+                os.O_RDONLY | os.O_CLOEXEC,
+                extra_dirs=state.extra_cwd_dirs,
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc))
         except FileNotFoundError:
             if target.is_symlink():
                 existed = True
@@ -994,52 +1073,54 @@ async def _put_file(request: web.Request) -> web.Response:
             raise ApiError(
                 400, "invalid_path", "parent component is not a directory"
             )
+        except IsADirectoryError:
+            raise ApiError(400, "is_directory", "target path is a directory")
         except OSError as exc:
-            raise ApiError(500, "io_error", f"failed to stat target: {exc}")
+            raise ApiError(500, "io_error", f"failed to open target: {exc}")
 
-        if expected_sha256 is not None:
-            if not existed:
-                raise ApiError(
-                    409,
-                    "conflict",
-                    "file does not exist; cannot verify expected_sha256",
-                )
-            hasher_cur = hashlib.sha256()
-            try:
-                with os.fdopen(
-                    open_beneath(
-                        state.root_dir,
-                        raw_path,
-                        os.O_RDONLY | os.O_CLOEXEC,
-                        extra_dirs=state.extra_cwd_dirs,
-                    ),
-                    "rb",
-                ) as fh:
-                    while True:
-                        chunk = await asyncio.to_thread(
-                            fh.read, FILE_STREAM_CHUNK_SIZE
+        if existing_fd is not None:
+            with os.fdopen(existing_fd, "rb") as fh:
+                fst = os.fstat(fh.fileno())
+                if stat.S_ISDIR(fst.st_mode):
+                    raise ApiError(
+                        400, "is_directory", "target path is a directory"
+                    )
+                existed = True
+                existing_mode = stat.S_IMODE(fst.st_mode)
+                if expected_sha256 is not None:
+                    if fst.st_size > state.max_file_bytes:
+                        raise ApiError(
+                            413,
+                            "too_large",
+                            f"file size exceeds limit ({state.max_file_bytes} bytes)",
                         )
-                        if not chunk:
-                            break
-                        hasher_cur.update(chunk)
-            except ValueError as exc:
-                raise ApiError(400, "invalid_path", str(exc))
-            except FileNotFoundError:
-                raise ApiError(
-                    409,
-                    "conflict",
-                    "file does not exist; cannot verify expected_sha256",
-                )
-            except OSError as exc:
-                raise ApiError(500, "io_error", f"failed to read target: {exc}")
-            actual_sha = hasher_cur.hexdigest()
-            if actual_sha != expected_sha256:
-                raise ApiError(
-                    409,
-                    "conflict",
-                    f"sha256 mismatch: expected {expected_sha256}, "
-                    f"actual {actual_sha}",
-                )
+                    hasher_cur = hashlib.sha256()
+                    try:
+                        while True:
+                            chunk = await asyncio.to_thread(
+                                fh.read, FILE_STREAM_CHUNK_SIZE
+                            )
+                            if not chunk:
+                                break
+                            hasher_cur.update(chunk)
+                    except OSError as exc:
+                        raise ApiError(
+                            500, "io_error", f"failed to read target: {exc}"
+                        )
+                    actual_sha = hasher_cur.hexdigest()
+                    if actual_sha != expected_sha256:
+                        raise ApiError(
+                            409,
+                            "conflict",
+                            f"sha256 mismatch: expected {expected_sha256}, "
+                            f"actual {actual_sha}",
+                        )
+        elif expected_sha256 is not None:
+            raise ApiError(
+                409,
+                "conflict",
+                "file does not exist; cannot verify expected_sha256",
+            )
 
         if existed and not overwrite:
             raise ApiError(
@@ -1196,12 +1277,14 @@ async def _patch(request: web.Request) -> web.Response:
             raise ApiError(400, "is_directory", "target path is a directory")
 
         try:
-            fh = os.fdopen(
-                open_beneath(
-                    state.root_dir, raw_path, os.O_RDONLY | os.O_CLOEXEC, extra_dirs=state.extra_cwd_dirs
-                ),
-                "rb",
+            fd = await asyncio.to_thread(
+                open_beneath,
+                state.root_dir,
+                raw_path,
+                os.O_RDONLY | os.O_CLOEXEC,
+                extra_dirs=state.extra_cwd_dirs,
             )
+            fh = os.fdopen(fd, "rb")
         except ValueError as exc:
             raise ApiError(400, "invalid_path", str(exc))
         except (FileNotFoundError, NotADirectoryError):
@@ -1357,6 +1440,7 @@ def create_app(
     access_common_name: str,
     access_team_domain: str = "",
     access_aud: str = "",
+    max_concurrent_waits: int = 16,
 ) -> web.Application:
     app = web.Application(
         middlewares=[error_middleware, auth_middleware],
@@ -1377,7 +1461,13 @@ def create_app(
             if access_team_domain and access_aud
             else None
         ),
+        max_concurrent_waits=max_concurrent_waits,
     )
+
+    async def _close_wait_executor(_app: web.Application) -> None:
+        app["state"].wait_executor.shutdown(wait=False)
+
+    app.on_cleanup.append(_close_wait_executor)
     app.router.add_get("/healthz", _healthz)
     app.router.add_get("/whoami", _whoami)
     app.router.add_get("/sessions", _list_sessions)

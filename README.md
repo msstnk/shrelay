@@ -276,7 +276,10 @@ be changed with `--config`). On the first start the file does not
 exist yet: the daemon writes it with a randomly generated
 `auth_token` and every other key set to its effective value, then
 exits, so the file can be edited before the daemon serves anything.
-Every later start finds the file in place and starts serving.
+Every later start finds the file in place and starts serving. If
+the file's permissions later grant group or other access, startup
+logs a warning (it still starts). An empty `auth_token` is
+rejected at startup.
 
 Almost every command line option can also be set in the config
 file; the table below lists every field. Every request must carry
@@ -300,6 +303,7 @@ values):
   "session_ttl": 300.0,
   "term_grace": 5.0,
   "max_sessions": 32,
+  "max_concurrent_waits": 16,
   "max_output_bytes": 10485760,
   "max_total_bytes": 209715200,
   "max_file_bytes": 104857600,
@@ -323,6 +327,7 @@ values):
 | `session_ttl` | `300` | Seconds a finished session is retained |
 | `term_grace` | `5` | Grace seconds between SIGTERM and SIGKILL when a session is killed |
 | `max_sessions` | `32` | Maximum concurrent running sessions |
+| `max_concurrent_waits` | `16` | Maximum concurrent session waits; further waits are rejected with 429 |
 | `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
 | `max_file_bytes` | `104857600` | File size limit for `GET /file`, `GET /file/meta`, `PUT /file` and `POST /patch` (bytes) |
@@ -389,8 +394,9 @@ usage: shrelay.py [-h] [--host HOST] [--port PORT] [--cwd CWD]
                   [--session-ttl SESSION_TTL]
                   [--max-output-bytes MAX_OUTPUT_BYTES]
                   [--max-total-bytes MAX_TOTAL_BYTES]
-                  [--max-sessions MAX_SESSIONS] [--term-grace TERM_GRACE]
-                  [--max-file-bytes MAX_FILE_BYTES]
+                  [--max-sessions MAX_SESSIONS]
+                  [--max-concurrent-waits MAX_CONCURRENT_WAITS]
+                  [--term-grace TERM_GRACE] [--max-file-bytes MAX_FILE_BYTES]
 
 HTTP JSON daemon for executing commands with session management.
 
@@ -421,6 +427,8 @@ options:
                         (default: 209715200)
   --max-sessions MAX_SESSIONS
                         Maximum concurrent running sessions (default: 32)
+  --max-concurrent-waits MAX_CONCURRENT_WAITS
+                        Maximum concurrent session waits (default: 16)
   --term-grace TERM_GRACE
                         Grace seconds between SIGTERM and SIGKILL (default: 5)
   --max-file-bytes MAX_FILE_BYTES
@@ -449,10 +457,11 @@ Errors are JSON:
 are limited to 1 MiB; the body is read incrementally and rejected
 with `413` as soon as it exceeds the limit, so the limit also
 bounds how much a single JSON request can make the daemon buffer.
-File paths are relative to the daemon's root directory, or
-absolute paths under the root directory or an `extra_allowed_dirs`
-entry; paths that escape the allowed directories are rejected
-with `400` (`invalid_path`).
+File paths are relative to the daemon's root directory, or,
+while `extra_allowed_dirs` is non-empty, absolute paths under
+the root directory or an `extra_allowed_dirs` entry; paths that
+escape the allowed directories are rejected with `400`
+(`invalid_path`).
 
 Error codes used across the API:
 
@@ -467,7 +476,7 @@ Error codes used across the API:
 | 411 | `length_required` | A file upload without a Content-Length |
 | 413 | `payload_too_large`, `too_large` | A JSON body over 1 MiB, or a file over the size limit |
 | 416 | `range_not_satisfiable` | A read offset beyond the end of the file |
-| 429 | `too_many_sessions` | The maximum number of concurrently running sessions was reached |
+| 429 | `too_many_sessions`, `too_many_waits` | The maximum number of concurrently running sessions, or of concurrent session waits, was reached |
 | 500 | `io_error`, `spawn_failed`, `git_failed` | A failure on the daemon side |
 
 ### Example responses
@@ -554,8 +563,16 @@ Body (JSON):
   the command exits; the response then carries
   `expect_matched: true` and `matched_line` (the matching line's
   number). The command keeps running either way. Matching is per
-  line, over the lines still in the buffer. An invalid regex is
-  400 (`invalid_expect`).
+  line, over the lines still in the buffer; only the first 64 KiB
+  of each line is searched. An invalid regex, or one longer than
+  512 characters, is 400 (`invalid_expect`).
+
+Waits (the exec wait above and the follow/expect long-polls on
+`GET /sessions/{id}`) run on a dedicated thread pool, separate
+from the file, git and session-control operations: at most
+`max_concurrent_waits` waits (default 16) run concurrently, and
+a wait beyond that is rejected with 429 (`too_many_waits`)
+instead of queueing.
 
 Returns the session object plus `output` (last 80 lines),
 `total_lines`, `first_line`, `dropped_lines`, `dropped_bytes`.
@@ -597,7 +614,10 @@ Returns the session object plus `output`, `total_lines`,
 `output`, or the current `total_lines` when no line is included.
 404 if unknown.
 A finished session is kept for five minutes after it exits and
-is then discarded; after that, this returns 404 as well.
+is then discarded; after that, this returns 404 as well. Under
+total-output-cap pressure a finished session may be discarded
+earlier; the total cap evicts finished sessions only, so the
+combined buffered output of running sessions can exceed it.
 
 ### `GET /sessions`
 
@@ -647,7 +667,8 @@ Downloads a file. Query:
 - `limit` (integer, optional): maximum number of bytes to return.
 
 Returns the raw bytes, with a `Content-Range` header when a range
-is given. 416 if `offset` is past the end of the file.
+is given. 416 if `offset` is at or past the end of the file
+(for an empty file, any `offset` above 0).
 
 ### `PUT /file?path=<path>`
 
@@ -713,6 +734,15 @@ size of its contents.
 Lists a directory. `path` is optional and defaults to the root
 directory. Returns entries with `name`, `is_dir`, `size`,
 `mtime`.
+
+The git endpoints run git with repository-config execution
+disabled: `core.fsmonitor` and commit-signature verification are
+forced off, optional locks are not taken (the endpoints do not
+write the repository index), and the configuration listing does
+not follow `include` directives. They refuse a repository whose
+git directory lies outside the addressed tree, which includes a
+submodule or a linked work tree addressed directly, whose git
+directory lives in the main repository.
 
 ### `GET /git/summary?path=<path>`
 
