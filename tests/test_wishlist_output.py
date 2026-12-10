@@ -11,17 +11,17 @@ TOKEN = "test-token"
 AUTH = {"Authorization": "Bearer " + TOKEN}
 
 
-def _make_manager(**kw) -> SessionManager:
-    args = dict(
+def _make_manager(
+    max_output_bytes: int = 1 << 20, max_total_bytes: int = 8 << 20
+) -> SessionManager:
+    return SessionManager(
         shell_argv=["bash", "-c"],
         max_sessions=8,
-        max_output_bytes=1 << 20,
-        max_total_bytes=8 << 20,
+        max_output_bytes=max_output_bytes,
+        max_total_bytes=max_total_bytes,
         session_ttl=300.0,
         term_grace=0.2,
     )
-    args.update(kw)
-    return SessionManager(**args)
 
 
 def _make_app(manager, root, extras=()):
