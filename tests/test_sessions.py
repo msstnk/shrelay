@@ -187,7 +187,7 @@ def test_follow_validation(tmp_path):
             {"follow": "1"},  # follow without from
             {"from": "1", "timeout": "5"},  # timeout without follow
             {"from": "1", "follow": "yes"},  # invalid follow value
-            {"from": "1", "follow": "1", "timeout": "99"},  # timeout too large
+            {"from": "1", "follow": "1", "timeout": "601"},  # timeout too large
             {"from": "1", "follow": "1", "timeout": "-1"},  # timeout negative
             {"tail": "5", "follow": "1"},  # follow with tail (no from)
         ]

@@ -29,7 +29,14 @@ from .auth import (
     decode_access_jwt_claims,
     reverse_hostname,
 )
-from .gitops import GitError, get_diff, get_status, get_summary
+from .gitops import (
+    GitError,
+    get_diff,
+    get_diff_file,
+    get_show,
+    get_status,
+    get_summary,
+)
 from .locks import PathLockManager
 from .patching import PatchError, _is_sha256_hex, apply_unified_diff
 from .paths import (
@@ -389,9 +396,11 @@ async def _get_session(request: web.Request) -> web.Response:
             raise ApiError(
                 400, "invalid_query", "timeout must be a number of seconds"
             )
-        if timeout_val < 0 or timeout_val > 55:
+        if timeout_val < 0 or timeout_val > MAX_FOLLOW_TIMEOUT_SEC:
             raise ApiError(
-                400, "invalid_query", "timeout must be between 0 and 55"
+                400,
+                "invalid_query",
+                f"timeout must be between 0 and {MAX_FOLLOW_TIMEOUT_SEC:g}",
             )
         if not math.isfinite(timeout_val):
             raise ApiError(400, "invalid_query", "timeout must be finite")
@@ -495,7 +504,7 @@ def _git_repo(request: web.Request) -> Path:
 
 
 def _git_api_error(exc: GitError) -> ApiError:
-    status = 500 if exc.code == "git_failed" else 400
+    status = {"git_failed": 500, "not_found": 404}.get(exc.code, 400)
     return ApiError(status, exc.code, exc.message)
 
 
@@ -550,6 +559,18 @@ async def _git_diff(request: web.Request) -> web.Response:
                 400, "invalid_query", "preview must be between 0 and 40"
             )
 
+    file = _q(query, "file")
+    if file is not None:
+        if file == "":
+            raise ApiError(400, "invalid_query", "file must not be empty")
+        try:
+            result = await asyncio.to_thread(
+                get_diff_file, repo, base, staged, file
+            )
+        except GitError as exc:
+            raise _git_api_error(exc) from exc
+        return _ok({"path": _display_path(state, repo), **result})
+
     try:
         result = await asyncio.to_thread(get_diff, repo, base, staged, preview)
     except GitError as exc:
@@ -557,7 +578,29 @@ async def _git_diff(request: web.Request) -> web.Response:
     return _ok({"path": _display_path(state, repo), **result})
 
 
+async def _git_show(request: web.Request) -> web.Response:
+    state = _state(request)
+    repo = _git_repo(request)
+    ref = _q(request.query, "ref")
+    if ref is None or ref == "":
+        raise ApiError(400, "invalid_query", "ref is required")
+    file = _q(request.query, "file")
+    if file is None or file == "":
+        raise ApiError(400, "invalid_query", "file is required")
+    try:
+        result = await asyncio.to_thread(get_show, repo, ref, file)
+    except GitError as exc:
+        raise _git_api_error(exc) from exc
+    return _ok({"path": _display_path(state, repo), **result})
+
+
 MAX_EXPECT_PATTERN_LENGTH = 512
+
+# The daemon accepts long follow waits so a client can track a
+# long-running command in one request. An intermediary (for
+# example the tunnel) may still cut a held response earlier;
+# clients resume from the last_line cursor when that happens.
+MAX_FOLLOW_TIMEOUT_SEC = 600.0
 
 
 def _compile_expect(raw: Any) -> Optional[re.Pattern[str]]:
@@ -640,23 +683,84 @@ async def _exec(request: web.Request) -> web.Response:
                 )
         env = env_raw
 
+    output_to_raw = body.get("output_to")
+    if output_to_raw is not None and not isinstance(output_to_raw, str):
+        raise ApiError(400, "invalid_path", "output_to must be a string path")
+
     if wait_sec > 0 or expect_pattern is not None:
         if state.active_waits >= state.max_concurrent_waits:
             raise ApiError(
                 429, "too_many_waits", "maximum concurrent waits reached"
             )
 
+    sink = None
+    sink_name = None
+    if output_to_raw is not None:
+        try:
+            out_target = resolve_transfer_path(
+                state.root_dir,
+                output_to_raw,
+                check_parent=True,
+                extra_dirs=state.extra_cwd_dirs,
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc)) from exc
+        if out_target == state.root_dir:
+            raise ApiError(400, "is_directory", "output_to is a directory")
+        out_base = anchor_base(state.root_dir, state.extra_cwd_dirs, out_target)
+        if out_base is None:
+            raise ApiError(400, "invalid_path", "path escapes root directory")
+        parent_rel = out_target.parent.relative_to(out_base).as_posix()
+        try:
+            await asyncio.to_thread(
+                mkdirs_beneath,
+                out_base,
+                None if parent_rel == "." else parent_rel,
+            )
+            out_fd = await asyncio.to_thread(
+                open_beneath,
+                state.root_dir,
+                output_to_raw,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
+                0o644,
+                extra_dirs=state.extra_cwd_dirs,
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc)) from exc
+        except IsADirectoryError:
+            raise ApiError(
+                400, "is_directory", "output_to is a directory"
+            ) from None
+        except OSError as exc:
+            raise ApiError(
+                500, "io_error", f"failed to open output_to: {exc}"
+            ) from exc
+        sink = os.fdopen(out_fd, "wb")
+        sink_name = _display_path(state, out_target)
+
     try:
-        session = state.manager.create_session(command=command, cwd=cwd, env=env)
+        session = state.manager.create_session(
+            command=command,
+            cwd=cwd,
+            env=env,
+            output_sink=sink,
+            output_sink_name=sink_name,
+        )
     except OverflowError:
+        if sink is not None:
+            sink.close()
         raise ApiError(
             429,
             "too_many_sessions",
             "maximum concurrent running sessions reached",
         )
     except OSError as exc:
+        if sink is not None:
+            sink.close()
         raise ApiError(500, "spawn_failed", f"failed to start process: {exc}")
     except ValueError as exc:
+        if sink is not None:
+            sink.close()
         raise ApiError(
             400, "invalid_command", f"invalid command or environment: {exc}"
         )
@@ -1485,4 +1589,5 @@ def create_app(
     app.router.add_get("/git/status", _git_status)
     app.router.add_get("/git/summary", _git_summary)
     app.router.add_get("/git/diff", _git_diff)
+    app.router.add_get("/git/show", _git_show)
     return app

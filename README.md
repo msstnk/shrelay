@@ -567,6 +567,15 @@ Body (JSON):
   line, over the lines still in the buffer; only the first 64 KiB
   of each line is searched. An invalid regex, or one longer than
   512 characters, is 400 (`invalid_expect`).
+- `output_to` (string, optional): a file path, resolved like the
+  file endpoints' paths (parent directories are created). The
+  session's complete output is written to that file as it is
+  produced, one line at a time, independently of the output
+  buffer's caps, and the file is closed when the session exits.
+  The session object carries `output_to` with the saved path
+  (root-relative, or absolute under an extra directory). Use it
+  to keep the full output of a long or verbose command without
+  redirecting in the shell command itself.
 
 Waits (the exec wait above and the follow/expect long-polls on
 `GET /sessions/{id}`) run on a dedicated thread pool, separate
@@ -597,10 +606,13 @@ Reads a session's output. Query (use either form, not both):
 
 The `from` form also accepts `follow=1&timeout=S`: the request
 then waits until line M exists, the session exits, or S seconds
-pass (default 25, maximum 55), whichever comes first, before
+pass (default 25, maximum 600), whichever comes first, before
 answering. This turns polling for new output into a single
 long-poll request: read with `from` set to the previous
-response's `last_line + 1`, follow, repeat.
+response's `last_line + 1`, follow, repeat. An intermediary
+between the client and the daemon (for example a tunnel) may
+cut a held response before the timeout expires; when that
+happens, resume following from the last received `last_line`.
 
 With `follow=1`, an `expect=<regex>` parameter can be added: the
 wait then also ends as soon as a line at or after M matches the
@@ -787,6 +799,22 @@ parameters the diff is the working tree against the index;
 `staged=1` diffs the index against HEAD; `base=<ref>` diffs against
 that commit. Untracked files never appear in a diff; see
 `/git/status` for those.
+
+With `file=<path>` (a repository-relative path), the response is
+instead `{path, base, staged, file, patch}` where `patch` is the
+complete patch text for that one file, without the preview caps
+above; a file with no changes returns an empty `patch`.
+
+### `GET /git/show?path=<path>&ref=<ref>&file=<file>`
+
+Returns `{path, ref, file, size, content}`: the content of one
+file at one ref in the repository at `path`, read with
+`git cat-file`. `ref` is required and must name a commit (branch,
+tag or hash); `file` is required and is a repository-relative
+path. A path that does not exist at the ref returns 404
+(`not_found`); a path that is not a file (a directory, a
+submodule) returns 400 (`not_a_file`); content that is not valid
+UTF-8 returns 400 (`binary_content`).
 
 ### `GET /whoami`
 
