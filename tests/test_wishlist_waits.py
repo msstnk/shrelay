@@ -51,7 +51,7 @@ async def _with_client(manager, scenario):
 def test_follow_timeout_600_accepted_601_rejected():
     async def scenario(client):
         resp = await client.post(
-            "/exec", json={"command": "printf 'x\\n'", "wait": 5}, headers=AUTH
+            "/exec", json={"command": "printf 'x\\n'", "wait_sec": 5}, headers=AUTH
         )
         sid = (await resp.json())["session_id"]
         resp = await client.get(
@@ -75,7 +75,7 @@ def test_follow_waits_for_late_output():
     async def scenario(client):
         resp = await client.post(
             "/exec",
-            json={"command": "sleep 2; printf 'late\\n'", "wait": 0},
+            json={"command": "sleep 2; printf 'late\\n'", "wait_sec": 0},
             headers=AUTH,
         )
         sid = (await resp.json())["session_id"]

@@ -567,6 +567,15 @@ Body (JSON):
   line, over the lines still in the buffer; only the first 64 KiB
   of each line is searched. An invalid regex, or one longer than
   512 characters, is 400 (`invalid_expect`).
+- `output_to` (string, optional): a file path, resolved like the
+  file endpoints' paths (parent directories are created). The
+  session's complete output is written to that file as it is
+  produced, one line at a time, independently of the output
+  buffer's caps, and the file is closed when the session exits.
+  The session object carries `output_to` with the saved path
+  (root-relative, or absolute under an extra directory). Use it
+  to keep the full output of a long or verbose command without
+  redirecting in the shell command itself.
 
 Waits (the exec wait above and the follow/expect long-polls on
 `GET /sessions/{id}`) run on a dedicated thread pool, separate

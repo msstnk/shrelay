@@ -683,23 +683,84 @@ async def _exec(request: web.Request) -> web.Response:
                 )
         env = env_raw
 
+    output_to_raw = body.get("output_to")
+    if output_to_raw is not None and not isinstance(output_to_raw, str):
+        raise ApiError(400, "invalid_path", "output_to must be a string path")
+
     if wait_sec > 0 or expect_pattern is not None:
         if state.active_waits >= state.max_concurrent_waits:
             raise ApiError(
                 429, "too_many_waits", "maximum concurrent waits reached"
             )
 
+    sink = None
+    sink_name = None
+    if output_to_raw is not None:
+        try:
+            out_target = resolve_transfer_path(
+                state.root_dir,
+                output_to_raw,
+                check_parent=True,
+                extra_dirs=state.extra_cwd_dirs,
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc)) from exc
+        if out_target == state.root_dir:
+            raise ApiError(400, "is_directory", "output_to is a directory")
+        out_base = anchor_base(state.root_dir, state.extra_cwd_dirs, out_target)
+        if out_base is None:
+            raise ApiError(400, "invalid_path", "path escapes root directory")
+        parent_rel = out_target.parent.relative_to(out_base).as_posix()
+        try:
+            await asyncio.to_thread(
+                mkdirs_beneath,
+                out_base,
+                None if parent_rel == "." else parent_rel,
+            )
+            out_fd = await asyncio.to_thread(
+                open_beneath,
+                state.root_dir,
+                output_to_raw,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
+                0o644,
+                extra_dirs=state.extra_cwd_dirs,
+            )
+        except ValueError as exc:
+            raise ApiError(400, "invalid_path", str(exc)) from exc
+        except IsADirectoryError:
+            raise ApiError(
+                400, "is_directory", "output_to is a directory"
+            ) from None
+        except OSError as exc:
+            raise ApiError(
+                500, "io_error", f"failed to open output_to: {exc}"
+            ) from exc
+        sink = os.fdopen(out_fd, "wb")
+        sink_name = _display_path(state, out_target)
+
     try:
-        session = state.manager.create_session(command=command, cwd=cwd, env=env)
+        session = state.manager.create_session(
+            command=command,
+            cwd=cwd,
+            env=env,
+            output_sink=sink,
+            output_sink_name=sink_name,
+        )
     except OverflowError:
+        if sink is not None:
+            sink.close()
         raise ApiError(
             429,
             "too_many_sessions",
             "maximum concurrent running sessions reached",
         )
     except OSError as exc:
+        if sink is not None:
+            sink.close()
         raise ApiError(500, "spawn_failed", f"failed to start process: {exc}")
     except ValueError as exc:
+        if sink is not None:
+            sink.close()
         raise ApiError(
             400, "invalid_command", f"invalid command or environment: {exc}"
         )

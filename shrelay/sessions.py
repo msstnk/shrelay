@@ -13,7 +13,7 @@ import uuid
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
 from .util import (
     CLEANUP_INTERVAL_SEC,
@@ -52,6 +52,8 @@ class Session:
         max_output_bytes: int,
         on_output_appended: Any,
         on_exited: Any,
+        output_sink: Optional[BinaryIO] = None,
+        output_sink_name: Optional[str] = None,
     ) -> None:
         self.session_id = session_id
         self.command = command
@@ -62,6 +64,9 @@ class Session:
         self.max_output_bytes = max_output_bytes
         self._on_output_appended = on_output_appended
         self._on_exited = on_exited
+        self.output_sink = output_sink
+        self.output_sink_name = output_sink_name
+        self._sink_failed = False
 
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
@@ -117,6 +122,12 @@ class Session:
                 self.dropped_bytes += cut_bytes
             self.lines.append((seq, kept_str, kept_bytes))
             self.buffered_bytes += kept_bytes
+            if self.output_sink is not None and not self._sink_failed:
+                try:
+                    self.output_sink.write(line.encode("utf-8") + b"\n")
+                    self.output_sink.flush()
+                except OSError:
+                    self._sink_failed = True
             while self.buffered_bytes > self.max_output_bytes and self.lines:
                 _, _, old_bytes = self.lines.popleft()
                 self.buffered_bytes -= old_bytes
@@ -227,6 +238,13 @@ class Session:
             for thread in (self._stdout_thread, self._stderr_thread):
                 thread.join(timeout=_READER_DRAIN_GRACE_SEC)
 
+        if self.output_sink is not None:
+            try:
+                self.output_sink.close()
+            except OSError:
+                pass
+            self.output_sink = None
+
         with self.stdin_lock:
             if not self.stdin_closed and self.proc.stdin is not None:
                 try:
@@ -271,6 +289,7 @@ class Session:
                 "status": self.status,
                 "exit_code": self.exit_code,
                 "term_signal": self.term_signal,
+                "output_to": self.output_sink_name,
             }
 
     def get_output_payload(
@@ -294,6 +313,7 @@ class Session:
                 "status": self.status,
                 "exit_code": self.exit_code,
                 "term_signal": self.term_signal,
+                "output_to": self.output_sink_name,
             }
 
             total_lines = self.total_lines
@@ -511,6 +531,8 @@ class SessionManager:
         command: str,
         cwd: Optional[str],
         env: Optional[dict[str, str]],
+        output_sink: Optional[BinaryIO] = None,
+        output_sink_name: Optional[str] = None,
     ) -> Session:
         with self._lock:
             running_count = 0
@@ -550,6 +572,8 @@ class SessionManager:
                 max_output_bytes=self.max_output_bytes,
                 on_output_appended=self._note_output_appended,
                 on_exited=self._on_session_exited,
+                output_sink=output_sink,
+                output_sink_name=output_sink_name,
             )
             self._sessions[session_id] = session
 
