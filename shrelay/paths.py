@@ -37,9 +37,11 @@ def resolve_transfer_path(
 ) -> Path:
     """Resolve and validate a path under root or an extra directory.
 
-    Relative paths resolve under root. Absolute paths are accepted
-    only when extra_dirs is non-empty and the resolved path lies
-    under root or one of the extra directories.
+    Relative paths resolve against root and are accepted when the
+    resolved path lies under root or one of the extra directories
+    (the same rule resolve_exec_cwd applies). Absolute paths are
+    accepted only when extra_dirs is non-empty and the resolved
+    path lies under root or one of the extra directories.
 
     Raises ValueError if the path is invalid or escapes every
     allowed directory.
@@ -84,15 +86,16 @@ def resolve_transfer_path(
     except OSError as exc:
         raise ValueError(f"failed to resolve path: {exc}") from exc
 
-    if not resolved.is_relative_to(root):
+    base = anchor_base(root, extra_dirs, resolved)
+    if base is None:
         raise ValueError("path escapes root directory")
 
     if check_parent:
         try:
-            resolved_parent = candidate.parent.resolve()
+            resolved_parent = resolved.parent.resolve()
         except OSError as exc:
             raise ValueError(f"failed to resolve parent path: {exc}") from exc
-        if not resolved_parent.is_relative_to(root):
+        if not resolved_parent.is_relative_to(base):
             raise ValueError("parent path escapes root directory")
 
     return resolved

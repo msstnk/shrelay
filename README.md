@@ -331,7 +331,7 @@ values):
 | `max_output_bytes` | `10485760` | Output buffer cap per session (bytes) |
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
 | `max_file_bytes` | `104857600` | File size limit for `GET /file`, `GET /file/meta`, `PUT /file` and `POST /patch` (bytes) |
-| `extra_allowed_dirs` | `["/tmp"]` | Extra directories besides the root: allowed as an exec `cwd`, and file and git paths may address them by absolute path |
+| `extra_allowed_dirs` | `["/tmp"]` | Extra directories besides the root: allowed as an exec `cwd`, and file and git paths may address them by absolute path or by a relative path that resolves into them |
 | `access_common_name` | `YOUR_ACCESS_TOKEN_ID` in the generated file | Access service token Client ID matched against the JWT `common_name` claim; empty disables the check |
 | `access_team_domain` | `""` | Cloudflare One team domain; together with `access_aud`, enables JWT signature verification |
 | `access_aud` | `""` | Access application AUD tag; together with `access_team_domain`, enables JWT signature verification |
@@ -457,11 +457,12 @@ Errors are JSON:
 are limited to 1 MiB; the body is read incrementally and rejected
 with `413` as soon as it exceeds the limit, so the limit also
 bounds how much a single JSON request can make the daemon buffer.
-File paths are relative to the daemon's root directory, or,
-while `extra_allowed_dirs` is non-empty, absolute paths under
-the root directory or an `extra_allowed_dirs` entry; paths that
-escape the allowed directories are rejected with `400`
-(`invalid_path`).
+File paths are resolved against the daemon's root directory
+when relative, and are accepted when the resolved path lies
+under the root directory or an `extra_allowed_dirs` entry.
+Absolute paths are accepted only while `extra_allowed_dirs`
+is non-empty. Paths that escape every allowed directory are
+rejected with `400` (`invalid_path`).
 
 Error codes used across the API:
 
@@ -661,8 +662,8 @@ after it exits; deleting it after that returns 404.
 Downloads a file. Query:
 
 - `path` (string, required): relative to the root directory, or
-  an absolute path under the root directory or an
-  `extra_allowed_dirs` entry.
+  a path whose resolved form lies under the root
+  directory or an `extra_allowed_dirs` entry.
 - `offset` (integer, optional): byte offset to start from.
 - `limit` (integer, optional): maximum number of bytes to return.
 
@@ -677,8 +678,8 @@ Uploads a file; the request body is the raw file content
 100 MiB by default; `--max-file-bytes`). Query:
 
 - `path` (string, required): relative to the root directory, or
-  an absolute path under the root directory or an
-  `extra_allowed_dirs` entry.
+  a path whose resolved form lies under the root
+  directory or an `extra_allowed_dirs` entry.
 - `overwrite` (string, optional, default `true`): with `false`,
   an existing file is not overwritten and the write fails with
   409.
