@@ -31,9 +31,11 @@ def test_resolve_transfer_path_extra_dirs(tmp_path):
     # An absolute path outside every allowed directory is rejected.
     with pytest.raises(ValueError):
         resolve_transfer_path(root, "/etc/hostname", extra_dirs=[extra])
-    # Relative paths still resolve under root only.
-    with pytest.raises(ValueError):
-        resolve_transfer_path(root, "../extra/f.txt", extra_dirs=[extra])
+    # A relative path whose resolved form lands in an extra
+    # directory is accepted (the rule resolve_exec_cwd applies).
+    assert resolve_transfer_path(root, "../extra/f.txt", extra_dirs=[extra]) == (
+        target.resolve()
+    )
 
 
 def _git(cwd, *args):
