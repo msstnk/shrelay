@@ -597,10 +597,13 @@ Reads a session's output. Query (use either form, not both):
 
 The `from` form also accepts `follow=1&timeout=S`: the request
 then waits until line M exists, the session exits, or S seconds
-pass (default 25, maximum 55), whichever comes first, before
+pass (default 25, maximum 600), whichever comes first, before
 answering. This turns polling for new output into a single
 long-poll request: read with `from` set to the previous
-response's `last_line + 1`, follow, repeat.
+response's `last_line + 1`, follow, repeat. An intermediary
+between the client and the daemon (for example a tunnel) may
+cut a held response before the timeout expires; when that
+happens, resume following from the last received `last_line`.
 
 With `follow=1`, an `expect=<regex>` parameter can be added: the
 wait then also ends as soon as a line at or after M matches the

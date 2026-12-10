@@ -396,9 +396,11 @@ async def _get_session(request: web.Request) -> web.Response:
             raise ApiError(
                 400, "invalid_query", "timeout must be a number of seconds"
             )
-        if timeout_val < 0 or timeout_val > 55:
+        if timeout_val < 0 or timeout_val > MAX_FOLLOW_TIMEOUT_SEC:
             raise ApiError(
-                400, "invalid_query", "timeout must be between 0 and 55"
+                400,
+                "invalid_query",
+                f"timeout must be between 0 and {MAX_FOLLOW_TIMEOUT_SEC:g}",
             )
         if not math.isfinite(timeout_val):
             raise ApiError(400, "invalid_query", "timeout must be finite")
@@ -593,6 +595,12 @@ async def _git_show(request: web.Request) -> web.Response:
 
 
 MAX_EXPECT_PATTERN_LENGTH = 512
+
+# The daemon accepts long follow waits so a client can track a
+# long-running command in one request. An intermediary (for
+# example the tunnel) may still cut a held response earlier;
+# clients resume from the last_line cursor when that happens.
+MAX_FOLLOW_TIMEOUT_SEC = 600.0
 
 
 def _compile_expect(raw: Any) -> Optional[re.Pattern[str]]:
