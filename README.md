@@ -788,6 +788,22 @@ parameters the diff is the working tree against the index;
 that commit. Untracked files never appear in a diff; see
 `/git/status` for those.
 
+With `file=<path>` (a repository-relative path), the response is
+instead `{path, base, staged, file, patch}` where `patch` is the
+complete patch text for that one file, without the preview caps
+above; a file with no changes returns an empty `patch`.
+
+### `GET /git/show?path=<path>&ref=<ref>&file=<file>`
+
+Returns `{path, ref, file, size, content}`: the content of one
+file at one ref in the repository at `path`, read with
+`git cat-file`. `ref` is required and must name a commit (branch,
+tag or hash); `file` is required and is a repository-relative
+path. A path that does not exist at the ref returns 404
+(`not_found`); a path that is not a file (a directory, a
+submodule) returns 400 (`not_a_file`); content that is not valid
+UTF-8 returns 400 (`binary_content`).
+
 ### `GET /whoami`
 
 No parameters. Returns the caller's connection and Access

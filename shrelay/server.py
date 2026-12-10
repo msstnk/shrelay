@@ -29,7 +29,14 @@ from .auth import (
     decode_access_jwt_claims,
     reverse_hostname,
 )
-from .gitops import GitError, get_diff, get_status, get_summary
+from .gitops import (
+    GitError,
+    get_diff,
+    get_diff_file,
+    get_show,
+    get_status,
+    get_summary,
+)
 from .locks import PathLockManager
 from .patching import PatchError, _is_sha256_hex, apply_unified_diff
 from .paths import (
@@ -495,7 +502,7 @@ def _git_repo(request: web.Request) -> Path:
 
 
 def _git_api_error(exc: GitError) -> ApiError:
-    status = 500 if exc.code == "git_failed" else 400
+    status = {"git_failed": 500, "not_found": 404}.get(exc.code, 400)
     return ApiError(status, exc.code, exc.message)
 
 
@@ -550,8 +557,36 @@ async def _git_diff(request: web.Request) -> web.Response:
                 400, "invalid_query", "preview must be between 0 and 40"
             )
 
+    file = _q(query, "file")
+    if file is not None:
+        if file == "":
+            raise ApiError(400, "invalid_query", "file must not be empty")
+        try:
+            result = await asyncio.to_thread(
+                get_diff_file, repo, base, staged, file
+            )
+        except GitError as exc:
+            raise _git_api_error(exc) from exc
+        return _ok({"path": _display_path(state, repo), **result})
+
     try:
         result = await asyncio.to_thread(get_diff, repo, base, staged, preview)
+    except GitError as exc:
+        raise _git_api_error(exc) from exc
+    return _ok({"path": _display_path(state, repo), **result})
+
+
+async def _git_show(request: web.Request) -> web.Response:
+    state = _state(request)
+    repo = _git_repo(request)
+    ref = _q(request.query, "ref")
+    if ref is None or ref == "":
+        raise ApiError(400, "invalid_query", "ref is required")
+    file = _q(request.query, "file")
+    if file is None or file == "":
+        raise ApiError(400, "invalid_query", "file is required")
+    try:
+        result = await asyncio.to_thread(get_show, repo, ref, file)
     except GitError as exc:
         raise _git_api_error(exc) from exc
     return _ok({"path": _display_path(state, repo), **result})
@@ -1485,4 +1520,5 @@ def create_app(
     app.router.add_get("/git/status", _git_status)
     app.router.add_get("/git/summary", _git_summary)
     app.router.add_get("/git/diff", _git_diff)
+    app.router.add_get("/git/show", _git_show)
     return app

@@ -581,6 +581,63 @@ def _validate_base(repo: Path, base: str) -> None:
         raise GitError("invalid_ref", f"unknown ref: {base}") from None
 
 
+def _validate_repo_file(file: str) -> None:
+    if (
+        not file
+        or file.startswith(("-", "/"))
+        or "\x00" in file
+        or any(part in ("", "..") for part in file.split("/"))
+    ):
+        raise GitError(
+            "invalid_file", "file must be a repository-relative path"
+        )
+
+
+def get_show(repo: Path, ref: str, file: str) -> dict[str, Any]:
+    """Return the content of one file at a ref (read-only)."""
+    ensure_repo(repo)
+    _validate_base(repo, ref)
+    _validate_repo_file(file)
+    spec = f"{ref}:{file}"
+    try:
+        obj_type = _run_git(repo, ["cat-file", "-t", spec]).strip()
+    except GitError:
+        raise GitError(
+            "not_found", f"no such path at {ref}: {file}"
+        ) from None
+    if obj_type != b"blob":
+        raise GitError("not_a_file", f"path is not a file at {ref}: {file}")
+    content = _run_git(repo, ["cat-file", "blob", spec])
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitError(
+            "binary_content", f"file content is not valid UTF-8: {file}"
+        ) from None
+    return {"ref": ref, "file": file, "size": len(content), "content": text}
+
+
+def get_diff_file(
+    repo: Path, base: Optional[str], staged: bool, file: str
+) -> dict[str, Any]:
+    """Return the complete patch for one file, without preview caps."""
+    ensure_repo(repo)
+    _validate_repo_file(file)
+    mode: list[str] = ["diff", "--no-textconv", "--no-ext-diff", "--no-color"]
+    if staged:
+        mode.append("--cached")
+    if base is not None:
+        _validate_base(repo, base)
+        mode.append(base)
+    patch = _run_git(repo, [*mode, "--", file])
+    return {
+        "base": base,
+        "staged": staged,
+        "file": file,
+        "patch": _decode(patch),
+    }
+
+
 def get_diff(
     repo: Path,
     base: Optional[str],
