@@ -157,16 +157,16 @@ def _sanitize_log_value(value: Any) -> str:
     return str(value).replace("\r", "").replace("\n", "")
 
 
-def _log_access(request: web.Request) -> None:
+def _log_access(request: web.Request, status: int) -> None:
     info = _client_info(request)
     fields = [
-        f"access method={request.method}",
+        f"access status={status}",
+        f"method={request.method}",
         f"path={_sanitize_log_value(request.path_qs)}",
     ]
     for key in (
         "cf_connecting_ip",
         "peer_ip",
-        "cf_ipcountry",
         "access_common_name",
         "access_email",
         "source_hostname",
@@ -203,12 +203,14 @@ async def auth_middleware(request: web.Request, handler):
         try:
             client_ip = normalize_ip(request.remote or "")
         except ValueError:
+            _log_access(request, 403)
             return _error_response(403, "forbidden", "client IP not allowed")
         allowed = any(
             client_ip.version == net.version and client_ip in net
             for net in state.allow_networks
         )
         if not allowed:
+            _log_access(request, 403)
             return _error_response(403, "forbidden", "client IP not allowed")
 
     header = request.headers.get("Authorization")
@@ -220,6 +222,7 @@ async def auth_middleware(request: web.Request, handler):
         ):
             authorized = True
     if not authorized:
+        _log_access(request, 401)
         return _error_response(
             401, "unauthorized", "missing or invalid bearer token"
         )
@@ -234,6 +237,7 @@ async def auth_middleware(request: web.Request, handler):
                 )
             except AccessJwtError as exc:
                 log_line(f"access denied: JWT verification failed ({exc})")
+                _log_access(request, 403)
                 return _error_response(
                     403,
                     "access_jwt_invalid",
@@ -249,14 +253,23 @@ async def auth_middleware(request: web.Request, handler):
                 "access denied: common_name mismatch "
                 f"(presented {actual_cn!r})"
             )
+            _log_access(request, 403)
             return _error_response(
                 403,
                 "access_identity_mismatch",
                 "Cloudflare Access common_name does not match config",
             )
 
-    _log_access(request)
-    return await handler(request)
+    try:
+        response = await handler(request)
+    except (ApiError, web.HTTPException) as exc:
+        _log_access(request, exc.status)
+        raise
+    except Exception:
+        _log_access(request, 500)
+        raise
+    _log_access(request, response.status)
+    return response
 
 
 def _raw_header(request: web.Request, name: str) -> Optional[str]:
