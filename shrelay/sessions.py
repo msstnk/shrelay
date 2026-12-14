@@ -9,7 +9,7 @@ import os
 import subprocess
 import threading
 import time
-import uuid
+import secrets
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -269,8 +269,9 @@ class Session:
         self.done_event.set()
         self.activity_event.set()
         log_line(
-            f"session_end id={self.session_id} exit_code={exit_code} "
-            f"term_signal={term_signal} elapsed={elapsed:.3f}s"
+            f"session_end exit_code={exit_code} "
+            f"term_signal={term_signal} elapsed={elapsed:.3f}s "
+            f"id={self.session_id} pid={self.pid}"
         )
         self._on_exited()
 
@@ -550,7 +551,9 @@ class SessionManager:
             argv = self.shell_argv + [command]
             started_at = datetime.now().astimezone().isoformat()
             started_mono = time.monotonic()
-            session_id = str(uuid.uuid4())
+            session_id = secrets.token_hex(4)
+            while session_id in self._sessions:
+                session_id = secrets.token_hex(4)
 
             proc = subprocess.Popen(
                 argv,
@@ -579,8 +582,8 @@ class SessionManager:
 
         cmd_preview = command[:120]
         log_line(
-            f"session_start id={session.session_id} pid={session.pid} "
-            f"command={cmd_preview!r}"
+            f"session_start command={cmd_preview!r} "
+            f"id={session.session_id} pid={session.pid}"
         )
         session.start_io()
         return session
