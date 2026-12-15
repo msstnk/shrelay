@@ -487,7 +487,7 @@ finished inside the wait window:
 
 ```json
 {
-  "session_id": "0f3c2a10-7b1d-4e52-9a01-2c4d6e8f0a1b",
+  "session_id": "0f3c2a10",
   "command": "git -C repo log --oneline -1",
   "pid": 12345,
   "started_at": "2025-12-09T12:00:00+09:00",
