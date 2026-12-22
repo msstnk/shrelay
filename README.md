@@ -308,6 +308,7 @@ values):
   "max_total_bytes": 209715200,
   "max_file_bytes": 104857600,
   "extra_allowed_dirs": ["/tmp"],
+  "path_prepend": [],
   "access_common_name": "YOUR_ACCESS_TOKEN_ID",
   "access_team_domain": "",
   "access_aud": ""
@@ -332,6 +333,7 @@ values):
 | `max_total_bytes` | `209715200` | Output buffer cap across all sessions (bytes) |
 | `max_file_bytes` | `104857600` | File size limit for `GET /file`, `GET /file/meta`, `PUT /file` and `POST /patch` (bytes) |
 | `extra_allowed_dirs` | `["/tmp"]` | Extra directories besides the root: allowed as an exec `cwd`, and file and git paths may address them by absolute path or by a relative path that resolves into them |
+| `path_prepend` | `[]` | Directories prepended to the `PATH` of exec child processes; entries may use `~`, entries that are not existing directories are ignored with a warning, and a `PATH` set in a request's `env` replaces the result |
 | `access_common_name` | `YOUR_ACCESS_TOKEN_ID` in the generated file | Access service token Client ID matched against the JWT `common_name` claim; empty disables the check |
 | `access_team_domain` | `""` | Cloudflare One team domain; together with `access_aud`, enables JWT signature verification |
 | `access_aud` | `""` | Access application AUD tag; together with `access_team_domain`, enables JWT signature verification |

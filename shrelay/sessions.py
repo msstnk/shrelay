@@ -499,6 +499,7 @@ class SessionManager:
         max_total_bytes: int,
         session_ttl: float,
         term_grace: float,
+        path_prepend: Optional[list[Path]] = None,
     ) -> None:
         self.shell_argv = shell_argv
         self.max_sessions = max_sessions
@@ -506,6 +507,9 @@ class SessionManager:
         self.max_total_bytes = max_total_bytes
         self.session_ttl = session_ttl
         self.term_grace = term_grace
+        self.path_prepend: list[Path] = (
+            list(path_prepend) if path_prepend else []
+        )
 
         self._lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
@@ -545,6 +549,18 @@ class SessionManager:
                 raise OverflowError("max_sessions limit reached")
 
             full_env = os.environ.copy()
+            if self.path_prepend:
+                existing_path = full_env.get("PATH", "")
+                components = (
+                    existing_path.split(os.pathsep) if existing_path else []
+                )
+                prepend: list[str] = []
+                for prepend_path in self.path_prepend:
+                    prepend_str = str(prepend_path)
+                    if prepend_str not in prepend:
+                        prepend.append(prepend_str)
+                remaining = [c for c in components if c not in prepend]
+                full_env["PATH"] = os.pathsep.join(prepend + remaining)
             if env:
                 full_env.update(env)
 

@@ -38,6 +38,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         max_total_bytes=args.max_total_bytes,
         session_ttl=args.session_ttl,
         term_grace=args.term_grace,
+        path_prepend=args.path_prepend,
     )
     app = create_app(
         manager=manager,

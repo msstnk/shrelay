@@ -136,6 +136,7 @@ def _create_config_file(
     }
     payload.update(values)
     payload["extra_allowed_dirs"] = list(DEFAULT_EXTRA_ALLOWED_DIRS)
+    payload["path_prepend"] = []
     payload["access_common_name"] = DUMMY_ACCESS_COMMON_NAME
     payload["access_team_domain"] = ""
     payload["access_aud"] = ""
@@ -159,6 +160,7 @@ class _Args(argparse.Namespace):
 
     config_path: str
     extra_cwd_dirs: list[Path]
+    path_prepend: list[Path]
     access_common_name: str
     access_team_domain: str
     access_aud: str
@@ -280,6 +282,7 @@ def parse_and_validate_args(
     )
     args.config_path = str(config_path)
     args.extra_cwd_dirs = []
+    args.path_prepend = []
     args.access_common_name = ""
     args.access_team_domain = ""
     args.access_aud = ""
@@ -332,6 +335,28 @@ def parse_and_validate_args(
                 else:
                     log_line(
                         f"warning: ignoring extra_allowed_dirs entry {entry!r}: "
+                        "not an existing directory"
+                    )
+        cfg_prepend = config.get("path_prepend")
+        if cfg_prepend is not None:
+            if not isinstance(cfg_prepend, list) or not all(
+                isinstance(entry, str) for entry in cfg_prepend
+            ):
+                sys.stderr.write(
+                    f"error: config '{config_path}': 'path_prepend' "
+                    "must be a list of strings\n"
+                )
+                sys.exit(1)
+            for entry in cfg_prepend:
+                try:
+                    prepend_path = Path(entry).expanduser().resolve()
+                except (OSError, RuntimeError):
+                    prepend_path = None
+                if prepend_path is not None and prepend_path.is_dir():
+                    args.path_prepend.append(prepend_path)
+                else:
+                    log_line(
+                        f"warning: ignoring path_prepend entry {entry!r}: "
                         "not an existing directory"
                     )
         cfg_cn = config.get("access_common_name")
