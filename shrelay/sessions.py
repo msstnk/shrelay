@@ -557,9 +557,10 @@ class SessionManager:
                 prepend: list[str] = []
                 for prepend_path in self.path_prepend:
                     prepend_str = str(prepend_path)
-                    if prepend_str not in components and prepend_str not in prepend:
+                    if prepend_str not in prepend:
                         prepend.append(prepend_str)
-                full_env["PATH"] = os.pathsep.join(prepend + components)
+                remaining = [c for c in components if c not in prepend]
+                full_env["PATH"] = os.pathsep.join(prepend + remaining)
             if env:
                 full_env.update(env)
 

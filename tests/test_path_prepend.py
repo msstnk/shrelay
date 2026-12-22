@@ -125,7 +125,7 @@ def test_child_path_finds_executable_in_prepended_dir(tmp_path, monkeypatch):
     assert _run(manager, "command -v shrelay-dummy-tool") == str(dummy)
 
 
-def test_child_path_dedupes_entry_already_in_inherited_path(
+def test_child_path_moves_prepended_entry_to_the_front(
     tmp_path, monkeypatch
 ):
     dir_a = tmp_path / "dir-a"
@@ -137,12 +137,12 @@ def test_child_path_dedupes_entry_already_in_inherited_path(
     )
     manager = _make_manager([dir_a, dir_b])
     child_path = _child_path(manager)
-    # dir_a is already a component of the inherited PATH, so it is
-    # dropped from the prepend block and keeps its inherited
-    # position; dir_b is prepended ahead of it. dir_a must appear
-    # exactly once.
+    # dir_a is already a component of the inherited PATH, but a
+    # prepend entry always comes first in config order: dir_a is
+    # moved to the front with the rest of the prepend block, and
+    # the inherited copy is dropped, so dir_a appears exactly once.
     assert child_path == os.pathsep.join(
-        [str(dir_b), str(dir_a), "/usr/bin", "/bin"]
+        [str(dir_a), str(dir_b), "/usr/bin", "/bin"]
     )
     assert child_path.split(os.pathsep).count(str(dir_a)) == 1
 
