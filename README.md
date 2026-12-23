@@ -839,7 +839,7 @@ owner's behalf. The owner specified its behavior and operates it.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ## Trademarks
 
